@@ -4,6 +4,11 @@ from options import Options
 from pathlib import Path
 
 
+class ApiConnection:
+    def __init__(self, options):
+        self.options = options
+
+
 class SiteConnection:
     def __init__(self, options):
         self.options = options
