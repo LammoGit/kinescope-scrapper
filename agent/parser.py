@@ -1,5 +1,6 @@
 from connection import SiteConnection
 import re
+import asyncio
 
 
 class KinescopeParser:
@@ -44,21 +45,56 @@ class KinescopeParser:
                     print(f"[{agent_name} status]: found for {url}")
                     return [m3u8_url, video_name, video_description, thumbnail_url]
 
-    def download_video(self, connection, m3u8_url, dir_name, agent_name):
+    async def download_video(
+        self, connection, m3u8_url, dir_name, agent_name, semaphore=None
+    ):
         catalog = dir_name + "/"
-        for quality in ["480", "720", "1080"]:
+        qualities = ("480", "720", "1080")
+
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(max(1, connection.options.threads))
+
+        def download_quality(quality):
             video_result = connection.site_connect(
                 m3u8_url + "?quality=" + quality + "&type=video"
             )
             audio_result = connection.site_connect(
                 m3u8_url + "?quality=" + quality + "&type=audio&lang=und"
             )
-            if video_result[0] != None and audio_result[0] != None:
-                video_url = re.search("https.*mp4", video_result[0]).group()
-                audio_url = re.search("https.*mp4", audio_result[0]).group()
-                if video_url != None and audio_url != None:
-                    connection.download_media(video_url, catalog + quality, "video.mp4")
-                    connection.download_media(audio_url, catalog + quality, "audio.mp4")
-        print(
-            f"[{agent_name} status]: http://kinescope.io/{dir_name} video was downloaded successfuly."
+
+            if video_result[0] is None or audio_result[0] is None:
+                return False
+            video_url = re.search("https.*mp4", video_result[0])
+            audio_url = re.search("https.*mp4", audio_result[0])
+            if not video_url or not audio_url:
+                return False
+
+            connection.download_media(video_url, catalog + quality, "video.mp4")
+            connection.download_media(audio_url, catalog + quality, "audio.mp4")
+            return True
+
+        async def run_quality(quality):
+            async with semaphore:
+                return await asyncio.to_thread(download_quality, quality)
+
+        results = await asyncio.gather(
+            *(run_quality(quality) for quality in qualities), return_exceptions=True
         )
+
+        downloaded = {}
+        for quality, result in zip(qualities, results):
+            if isinstance(result, Exception):
+                downloaded[quality] = False
+                print(f"[{agent_name} status]: {quality} failed - {result}")
+            else:
+                downloaded[quality] = result
+
+        if any(downloaded.values()):
+            print(
+                f"[{agent_name} status]: https://kinescope.io/{dir_name} video was downloaded successfuly."
+            )
+        else:
+            print(
+                f"[{agent_name} status]: https://kinescope.io/{dir_name} video was not found."
+            )
+        return downloaded

@@ -35,7 +35,7 @@ Total downloaded videos: {count}
     6. Storage Path\t[{options.storage_path}]
     7. Threads Amount\t[{options.threads}]
     8. Timeout Time\t[{options.timeout}]
-    9. Retries Amout\t[{options.retries}]
+    9. Retries Amount\t[{options.retries}]
 
 {"-" * 47}
     0. Exit
@@ -137,6 +137,41 @@ class CommandLineParser:
             required=False,
             default=argparse.SUPPRESS,
             help="Установить время таймаута между запросами",
+        )
+        self.parser.add_argument(
+            "--coordinator_url",
+            type=str,
+            required=False,
+            default=argparse.SUPPRESS,
+            help="URL контраллера",
+        )
+        self.parser.add_argument(
+            "--ca_file",
+            type=str,
+            required=False,
+            default=argparse.SUPPRESS,
+            help="CA сертификат контраллера",
+        )
+        self.parser.add_argument(
+            "--config",
+            type=str,
+            required=False,
+            default=argparse.SUPPRESS,
+            help="Путь к файлу с конфигурацией для агента",
+        )
+        self.parser.add_argument(
+            "--worker_id",
+            type=int,
+            required=False,
+            default=argparse.SUPPRESS,
+            help="Id для агента",
+        )
+        self.parser.add_argument(
+            "--api-key-file",
+            type=str,
+            required=False,
+            default=argparse.SUPPRESS,
+            help="Путь к приватному Ed25519 ключу",
         )
 
     def parse(self, args=None):

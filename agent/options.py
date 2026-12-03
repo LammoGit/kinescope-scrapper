@@ -18,3 +18,11 @@ class Options(BaseModel):
     threads: int = 4
     timeout: float = 120
     retries: int = 3
+    heartbeat_interval: float = 10
+    progress_interval: float = 5
+
+    worker_id: Optional[int] = None
+    coordinator_url: Optional[str] = None
+    api_key_file: Optional[str] = None
+    ca_file: Optional[str] = None
+    config_file: Optional[str] = None

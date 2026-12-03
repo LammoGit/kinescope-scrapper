@@ -4,10 +4,25 @@ from options import Options
 from parser import KinescopeParser
 from itertools import count
 import threading
+from pathlib import Path
 import time
+import asyncio
+import json
 
 console_mode = threading.Event()
 stop_flag = threading.Event()
+
+
+def load_options(args_dict):
+    config_path = args_dict.pop("config", None)
+    data = {}
+
+    if config_path:
+        with Path(config_path).open("r", encoding="utf-8") as file:
+            data.update(json.load(file))
+
+    data.update(args_dict)
+    return Options(**data)
 
 
 def waiting_for_connection():
