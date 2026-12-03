@@ -120,15 +120,16 @@ func (s *WorkerService) DeleteWorkerByID(ctx context.Context, id int) error {
 	slog.Info("Worker deleted", "workerID", id)
 
 	if s.hub != nil {
-		topic := fmt.Sprintf("worker-%d", id)
-		s.hub.PublishAll([]string{topic, "worker-*"}, sse.SSEMessage{
-			Event: topic,
+		msg := sse.SSEMessage{
+			Event: "worker.delete",
 			Data:  map[string]int{"id": id},
-		})
+		}
+		topic := fmt.Sprintf("worker-%d", id)
+		s.hub.PublishAll([]string{topic, "worker-*"}, msg)
 		// Notify subscribers of /stream/workers/updates about the removal
 		s.hub.PublishAll(
 			[]string{fmt.Sprintf("worker-update-%d", id), "worker-update-*"},
-			sse.SSEMessage{Event: "worker.delete", Data: map[string]int{"id": id}},
+			msg,
 		)
 	}
 	return nil
@@ -139,11 +140,12 @@ func (s *WorkerService) publish(worker domain.Worker) {
 	if s.hub == nil {
 		return
 	}
+	msg := sse.SSEMessage{Event: "worker.update", Data: worker}
 	topic := fmt.Sprintf("worker-%d", worker.ID)
-	s.hub.PublishAll([]string{topic, "worker-*"}, sse.SSEMessage{Event: topic, Data: worker})
+	s.hub.PublishAll([]string{topic, "worker-*"}, msg)
 	// Notify subscribers of /stream/workers/updates about the change
 	s.hub.PublishAll(
 		[]string{fmt.Sprintf("worker-update-%d", worker.ID), "worker-update-*"},
-		sse.SSEMessage{Event: "worker.update", Data: worker},
+		msg,
 	)
 }

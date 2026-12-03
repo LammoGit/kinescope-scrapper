@@ -50,7 +50,7 @@ func NewJobService(ctx context.Context, hub *sse.Hub, storage st.Storage) (*JobS
 
 // CreateJob creates a job together with the ranges it processes
 func (s *JobService) CreateJob(ctx context.Context, config domain.JobConfig) (domain.Job, error) {
-	job := domain.Job{Config: config}
+	job := domain.Job{Config: config, Status: domain.JobStatusCreated}
 	err := s.storage.SaveJob(ctx, &job)
 	result := "success"
 	code := 200
