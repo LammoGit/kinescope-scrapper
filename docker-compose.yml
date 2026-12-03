@@ -5,7 +5,7 @@ services:
       - .env
     container_name: scrappy_db
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -70,6 +70,7 @@ services:
       - s3
     volumes:
       - static:/static
+      - ./coordinator/openapi.html:/static/api-docs.html:ro
       - ./cert.crt:/etc/nginx/cert.crt
       - ./cert.key:/etc/nginx/cert.key
 
