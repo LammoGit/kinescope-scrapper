@@ -76,7 +76,9 @@ If you want to cancle change just press Enter with null input field or write 0."
 
 class CommandLineParser:
     def __init__(self):
-        self.parser = argparse.ArgumentParser(description="Агент для парсинга сайтов")
+        self.parser = argparse.ArgumentParser(
+            description="Агент для парсинга и загрузги видео с сайта kinsecope. Можно его использовать как в связке с контраллером, так и просто как утилиту на компьютере."
+        )
         self._add_arguments()
 
     def _add_arguments(self):
