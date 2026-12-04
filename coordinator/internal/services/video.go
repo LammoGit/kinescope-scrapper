@@ -31,7 +31,7 @@ const (
 
 // S3Storage issues presigned links for an S3-compatible storage
 type S3Storage struct {
-	endpoint  url.URL
+	public    url.URL
 	accessKey string
 	secretKey string
 	region    string
@@ -45,12 +45,12 @@ type VideoService struct {
 }
 
 // NewVideoService creates a new VideoService
-func NewVideoService(_ context.Context, _ *sse.Hub, storage st.Storage, s3URL, s3Region, s3Bucket, s3AccessKey, s3SecretKey string) (*VideoService, error) {
+func NewVideoService(_ context.Context, _ *sse.Hub, storage st.Storage, s3URL, s3PublicURL, s3Region, s3Bucket, s3AccessKey, s3SecretKey string) (*VideoService, error) {
 	if storage == nil {
 		return nil, ErrVideoStorageUnavailable
 	}
 
-	s3, err := NewS3Storage(s3URL, s3AccessKey, s3SecretKey, s3Region, s3Bucket)
+	s3, err := NewS3Storage(s3URL, s3PublicURL, s3AccessKey, s3SecretKey, s3Region, s3Bucket)
 	if err != nil {
 		return nil, err
 	}
@@ -67,19 +67,19 @@ func (s *VideoService) StorageKey(resourceID int) (string, string) {
 }
 
 // UploadLink returns a presigned link a worker uploads a resource to
-func (s *VideoService) UploadLink(resourceID int) (string, error) {
+func (s *VideoService) UploadLink(resourceID int, publicBase string) (string, error) {
 	bucket, objectKey := s.StorageKey(resourceID)
-	return s.s3.presign("PUT", bucket, objectKey, uploadLinkTTL)
+	return s.s3.presign("PUT", bucket, objectKey, uploadLinkTTL, publicBase)
 }
 
 // GetVideoByID returns a video with the given id
-func (s *VideoService) GetVideoByID(ctx context.Context, id int) (domain.Video, string, error) {
+func (s *VideoService) GetVideoByID(ctx context.Context, id int, publicBase string) (domain.Video, string, error) {
 	video, err := s.storage.GetVideoByID(ctx, id)
 	if err != nil {
 		return video, "", err
 	}
 
-	streamURL, err := s.downloadLink(video)
+	streamURL, err := s.downloadLink(video, publicBase)
 	if err != nil {
 		return video, "", err
 	}
@@ -88,10 +88,10 @@ func (s *VideoService) GetVideoByID(ctx context.Context, id int) (domain.Video, 
 }
 
 // downloadLink returns a link the video can be streamed from
-func (s *VideoService) downloadLink(video domain.Video) (string, error) {
+func (s *VideoService) downloadLink(video domain.Video, publicBase string) (string, error) {
 	bucket := video.StorageMetadata.BucketName
 	objectKey := strings.TrimLeft(video.StorageMetadata.ObjectKey, "/")
-	return s.s3.DownloadLink(bucket, objectKey)
+	return s.s3.DownloadLink(bucket, objectKey, publicBase)
 }
 
 // GetVideosByJobID returns every video belonging to a job
@@ -123,14 +123,23 @@ func (s *VideoService) GetRecommendedForVideo(ctx context.Context, videoID, limi
 }
 
 // NewS3Storage creates a new StorageService
-func NewS3Storage(endpoint string, accessKey string, secretKey string, region string, bucket string) (*S3Storage, error) {
+func NewS3Storage(endpoint, publicURL, accessKey, secretKey, region, bucket string) (*S3Storage, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Host == "" {
 		return nil, ErrS3EndpointInvalid
 	}
 
+	public := *parsed
+	if publicURL != "" {
+		parsedPublic, err := url.Parse(publicURL)
+		if err != nil || parsedPublic.Host == "" {
+			return nil, ErrS3EndpointInvalid
+		}
+		public = *parsedPublic
+	}
+
 	return &S3Storage{
-		endpoint:  *parsed,
+		public:    public,
 		accessKey: accessKey,
 		secretKey: secretKey,
 		region:    region,
@@ -144,23 +153,35 @@ func (s *S3Storage) Bucket() string {
 }
 
 // UploadLink returns a presigned PUT link a resource is uploaded to
-func (s *S3Storage) UploadLink(bucket string, objectKey string) (string, error) {
-	return s.presign("PUT", bucket, objectKey, uploadLinkTTL)
+func (s *S3Storage) UploadLink(bucket string, objectKey string, publicBase string) (string, error) {
+	return s.presign("PUT", bucket, objectKey, uploadLinkTTL, publicBase)
 }
 
 // DownloadLink returns a presigned GET link a resource is streamed from
-func (s *S3Storage) DownloadLink(bucket string, objectKey string) (string, error) {
-	return s.presign("GET", bucket, objectKey, downloadLinkTTL)
+func (s *S3Storage) DownloadLink(bucket string, objectKey string, publicBase string) (string, error) {
+	return s.presign("GET", bucket, objectKey, downloadLinkTTL, publicBase)
 }
 
-// presign creates an AWS SigV4 query-signed link for the given object
-func (s *S3Storage) presign(method string, bucket string, objectKey string, ttl time.Duration) (string, error) {
+// presign creates an AWS SigV4 query-signed link for the given object.
+// publicBase is an optional external URL, its path is a gateway prefix that
+// is stripped before the request reaches S3 and therefore is not signed.
+func (s *S3Storage) presign(method string, bucket string, objectKey string, ttl time.Duration, publicBase string) (string, error) {
+	base := s.public
+	if publicBase != "" {
+		parsed, err := url.Parse(publicBase)
+		if err != nil || parsed.Host == "" {
+			return "", ErrS3EndpointInvalid
+		}
+		base = *parsed
+	}
+
 	now := time.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	date := now.Format("20060102")
 
 	scope := strings.Join([]string{date, s.region, "s3", "aws4_request"}, "/")
 	path := "/" + bucket + "/" + strings.TrimLeft(objectKey, "/")
+	publicPath := strings.TrimRight(base.Path, "/") + path
 
 	// Only the host header is signed, everything else is enforced by the query
 	query := map[string]string{
@@ -176,7 +197,7 @@ func (s *S3Storage) presign(method string, bucket string, objectKey string, ttl 
 		method,
 		encodePath(path),
 		canonicalQuery,
-		"host:" + s.endpoint.Host + "\n",
+		"host:" + base.Host + "\n",
 		"host",
 		"UNSIGNED-PAYLOAD",
 	}, "\n")
@@ -196,9 +217,10 @@ func (s *S3Storage) presign(method string, bucket string, objectKey string, ttl 
 	signature := hex.EncodeToString(hmacSHA256(key, stringToSign))
 
 	return fmt.Sprintf(
-		"%s%s?%s&X-Amz-Signature=%s",
-		s.endpoint.String(),
-		encodePath(path),
+		"%s://%s%s?%s&X-Amz-Signature=%s",
+		base.Scheme,
+		base.Host,
+		encodePath(publicPath),
 		canonicalQuery,
 		signature,
 	), nil

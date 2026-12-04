@@ -115,6 +115,28 @@ curl -k -X POST https://localhost:9000/api/workers/register \
   -d '{"name":"worker-1","host":"192.168.1.10","ssh_port":22,"ssh_user":"admin","threads":4,"storage_path":"/var/lib/worker","min_free_space_gb":10}'
 ```
 
+### Run local test workers
+
+Three disposable SSH workers can be started on the same host:
+
+```bash
+docker compose -f docker-compose.agents.yml up -d --build
+```
+
+They listen on `2221`-`2223` (user `root`, password `workerpass`), use the host
+network and store downloaded videos in `./agent-data/agent-N`. Register them
+with host `host.docker.internal`, the matching port, `threads` of your choice,
+`storage_path` `/data/videos` and `min_free_space_gb` `0`:
+
+```bash
+for i in 1 2 3; do
+  curl -k -X POST https://localhost:9000/api/workers/register \
+    -H "Authorization: Bearer $TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"name\":\"agent-$i\",\"host\":\"host.docker.internal\",\"ssh_port\":$((2220+i)),\"ssh_user\":\"root\",\"ssh_password\":\"workerpass\",\"threads\":2,\"storage_path\":\"/data/videos\",\"min_free_space_gb\":0}"
+done
+```
+
 ### Subscribe to real-time updates
 ```bash
 curl -k -N https://localhost:9000/api/stream/workers/updates \

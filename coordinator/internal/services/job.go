@@ -381,24 +381,33 @@ func (s *JobService) assignAvailableRanges(ctx context.Context) {
 			}
 
 			if err := s.storage.SaveJob(ctx, &draft); err != nil {
+				slog.Error("Failed to save job with a leased range", "jobID", draft.ID, "workerID", workerID, "error", err)
 				continue
 			}
 
-			var savedRange *domain.Range
+			// Ranges live in their own table, so the freshly leased block has
+			// to be persisted to get an identifier the worker can complete.
+			if err := s.storage.SaveRange(ctx, &claimed); err != nil {
+				slog.Error("Failed to save a leased range", "jobID", draft.ID, "workerID", workerID, "error", err)
+				continue
+			}
+
 			for i := range draft.Ranges {
 				if draft.Ranges[i].RangeStart == claimed.RangeStart && draft.Ranges[i].RangeEnd == claimed.RangeEnd {
-					savedRange = &draft.Ranges[i]
+					draft.Ranges[i] = claimed.Clone()
 					break
 				}
 			}
 
 			select {
-			case ch <- *savedRange:
+			case ch <- claimed:
 				jobs[c.idx] = draft
 				delete(s.leasers, workerID)
 			default:
-				savedRange.Release()
-				_ = s.storage.SaveJob(ctx, &draft)
+				claimed.Release()
+				if err := s.storage.SaveRange(ctx, &claimed); err != nil {
+					slog.Error("Failed to release an undelivered range", "rangeID", claimed.ID, "error", err)
+				}
 				jobs[c.idx] = draft
 			}
 			break
@@ -417,6 +426,20 @@ func (s *JobService) ReceiveWorkerHeartbeat(ctx context.Context, workerID int) e
 
 // Lease blocks until a range is assigned to the worker or the context ends
 func (s *JobService) Lease(ctx context.Context, workerID int) (domain.Range, error) {
+	// Return the range that is still leased to this worker. This makes the
+	// endpoint idempotent and lets an agent resume after a restart.
+	if ranges, err := s.storage.GetRangesByWorkerID(ctx, workerID); err == nil {
+		now := time.Now()
+		for _, r := range ranges {
+			if r.LeasedBy != workerID || r.LeaseExpired(now) || r.Exhausted() {
+				continue
+			}
+			if r.Status == domain.JobStatusRunning {
+				return r, nil
+			}
+		}
+	}
+
 	s.mu.Lock()
 	var ch chan domain.Range
 	if chl, ok := s.leasers[workerID]; ok {
@@ -455,10 +478,25 @@ func (s *JobService) WorkerCompleted(ctx context.Context, workerID, rangeID int)
 		return utility.NewForbiddenError("range is leased by another worker")
 	}
 
-	r.Complete()
+	if r.Status != domain.JobStatusCompleted {
+		r.Complete()
 
-	if err := s.storage.SaveRange(ctx, &r); err != nil {
+		if err := s.storage.SaveRange(ctx, &r); err != nil {
+			return err
+		}
+	}
+
+	job, err := s.storage.GetJobByID(ctx, r.JobID)
+	if err != nil {
 		return err
+	}
+	if job.Status != domain.JobStatusCompleted && job.AllRangesCompleted() {
+		job.Status = domain.JobStatusCompleted
+		if err := s.storage.SaveJob(ctx, &job); err != nil {
+			return err
+		}
+		s.publish("job.update", job)
+		slog.Info("Job completed", "jobID", job.ID)
 	}
 
 	s.signal()

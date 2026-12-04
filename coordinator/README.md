@@ -25,7 +25,10 @@ Optional:
 - `ARGON2_THREADS` - Argon2id parallelism, defaults to 2
 - `PASSWORD_HASH_LEN` - password hash length in bytes, defaults to 32
 - `SALT_SIZE` - password salt size in bytes, defaults to 16
-- `S3_SERVER_URL` - S3 endpoint used to presign upload and download links
+- `COORDINATOR_PUBLIC_URL` - public coordinator URL written to the agent config, derived from the registration request when empty
+- `COORDINATOR_CA_FILE` - CA certificate copied to workers during provisioning
+- `S3_SERVER_URL` - S3 endpoint the coordinator uses to presign upload and download links
+- `S3_PUBLIC_URL` - optional external S3 URL used in presigned links, for example `https://domain:9000/s3`; derived from the request when empty
 - `S3_ACCESS_KEY` - S3 access key
 - `S3_SECRET_KEY` - S3 secret key
 - `S3_REGION` - S3 region

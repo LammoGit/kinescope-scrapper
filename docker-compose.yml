@@ -41,6 +41,9 @@ services:
       - .env
     environment:
       POSTGRES_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=disable"
+      COORDINATOR_CA_FILE: "/etc/scrappy/ca.crt"
+      COORDINATOR_PUBLIC_URL: "${COORDINATOR_PUBLIC_URL:-}"
+      S3_PUBLIC_URL: "${S3_PUBLIC_URL:-}"
     container_name: scrappy_backend
     ports:
       - "8080:8080"
@@ -50,6 +53,7 @@ services:
         condition: service_healthy
     volumes:
       - keys:/keys
+      - ./cert.crt:/etc/scrappy/ca.crt:ro
     restart: always
 
   frontend:

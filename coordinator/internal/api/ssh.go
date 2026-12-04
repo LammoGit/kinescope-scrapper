@@ -25,6 +25,8 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin:     func(r *http.Request) bool { return true },
 }
 
+var ErrWorkerHostKeyIsEmpty = utility.NewInternalError("worker doesn't have an ssh host key")
+
 // sshDialTimeout is how long the coordinator waits for the worker's SSH port
 const sshDialTimeout = 10 * time.Second
 
@@ -65,7 +67,13 @@ func LoadSSHRouter(router gin.IRouter, app *app.App) {
 			return
 		}
 
-		pubKey, err := ssh.NewPublicKey(worker.PublicKey)
+		if len(worker.HostKey) == 0 {
+			slog.Error("Worker has no SSH host key", "workerId", workerID)
+			utility.SendError(c, ErrWorkerHostKeyIsEmpty)
+			return
+		}
+
+		pubKey, err := ssh.NewPublicKey(worker.HostKey)
 		if err != nil {
 			slog.Error("Failed to parse worker host public key", "workerId", workerID, "error", err)
 			utility.SendError(c, err)

@@ -1,0 +1,44 @@
+# Local-only workers for testing coordinator provisioning.
+# They share the host network so the agent can reach the gateway on
+# https://localhost:9000 exactly as it will on a real worker.
+#
+#   docker compose -f docker-compose.agents.yml up -d --build
+#
+# Register them in the UI with host "host.docker.internal" and ports
+# 2221/2222/2223, user "root", password "workerpass".
+services:
+  agent-1:
+    build:
+      context: .
+      dockerfile: docker/worker/Dockerfile
+    image: scrappy-agent-node:latest
+    container_name: scrappy-agent-1
+    network_mode: host
+    command: ["/usr/sbin/sshd", "-D", "-e", "-p", "2221"]
+    volumes:
+      - ./agent-data/agent-1:/data
+    restart: unless-stopped
+
+  agent-2:
+    build:
+      context: .
+      dockerfile: docker/worker/Dockerfile
+    image: scrappy-agent-node:latest
+    container_name: scrappy-agent-2
+    network_mode: host
+    command: ["/usr/sbin/sshd", "-D", "-e", "-p", "2222"]
+    volumes:
+      - ./agent-data/agent-2:/data
+    restart: unless-stopped
+
+  agent-3:
+    build:
+      context: .
+      dockerfile: docker/worker/Dockerfile
+    image: scrappy-agent-node:latest
+    container_name: scrappy-agent-3
+    network_mode: host
+    command: ["/usr/sbin/sshd", "-D", "-e", "-p", "2223"]
+    volumes:
+      - ./agent-data/agent-3:/data
+    restart: unless-stopped

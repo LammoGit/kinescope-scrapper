@@ -2,12 +2,14 @@ from cli import CommandLineParser, CommandLineInterface
 from connection import SiteConnection
 from options import Options
 from parser import KinescopeParser
+from runner import run_agent, run_batch, run_one
 from itertools import count
 import threading
 from pathlib import Path
 import time
 import asyncio
 import json
+import sys
 
 console_mode = threading.Event()
 stop_flag = threading.Event()
@@ -22,14 +24,16 @@ def load_options(args_dict):
             data.update(json.load(file))
 
     data.update(args_dict)
+    if config_path:
+        data["config_file"] = config_path
+    if "storage_path" in data:
+        data["storage_path"] = str(data["storage_path"]).rstrip("/") + "/"
     return Options(**data)
 
 
 def waiting_for_connection():
     while not stop_flag.is_set():
-        if console_mode.is_set():
-            time.sleep(0.1)
-            continue
+        time.sleep(0.1)
 
 
 def wait_for_enter(parser, connection, options):
@@ -111,34 +115,40 @@ def console_loop(interface, parser, connection, options):
 
 
 def get_video(parser, options, connection, url):
-    search_result = parser.search_for_metadata(connection, url, options.agent_name)
-    if search_result:
-        connection.download_metadata(url[21:], search_result[1], search_result[2])
-        connection.download_media(search_result[3], url[21:], "thumbnail.jpg")
-        parser.download_video(
-            connection, search_result[0], url[21:], options.agent_name
-        )
+    try:
+        asyncio.run(run_one(parser, connection, options, url))
+    except KeyboardInterrupt:
+        pass
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
+
     option_parser = CommandLineParser()
     args_dict = option_parser.parse()
-    options = Options(**args_dict)
+    options = load_options(args_dict)
+
+    if options.coordinator_url and options.worker_id is not None:
+        asyncio.run(run_agent(options))
+        return
 
     parser = KinescopeParser()
     connection = SiteConnection(options)
 
     if "base_url" in args_dict:
         get_video(parser, options, connection, options.base_url)
-    elif (
-        "base_url" not in args_dict
-        and "range_start" in args_dict
-        and "range_end" in args_dict
-    ):
-        for id in range(options.range_start, options.range_end):
-            url = options.base_url + "/" + str(id)
-            print(f"[{options.agent_name} status: started search for {url}]")
-            get_video(parser, options, connection, url)
+    elif "range_start" in args_dict:
+        asyncio.run(
+            run_batch(
+                parser,
+                connection,
+                options,
+                options.range_start,
+                options.range_end,
+            )
+        )
     else:
         print("Waiting for connection, for manual use press Enter...")
         connection_thread = threading.Thread(target=waiting_for_connection, daemon=True)

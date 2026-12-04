@@ -16,7 +16,7 @@ const emptyJob = (): JobConfig => ({
   max_tries: 4,
   global_rate_limit_rps: 20,
   stop_on_consecutive_missing: 0,
-  servers: [emptyServer()],
+  servers: [],
 })
 
 export default function Jobs() {

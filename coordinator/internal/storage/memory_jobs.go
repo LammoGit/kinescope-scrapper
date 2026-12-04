@@ -160,7 +160,6 @@ func (jr *JobRepository) SaveRange(ctx context.Context, rangeBlock *domain.Range
 			rangeBlock.Status = domain.JobStatusCreated
 		}
 		rangeBlock.UpdatedAt = now
-		rangeBlock.LeasedBy = 0
 		if err := job.AddRange(rangeBlock.Clone()); err != nil {
 			return err
 		}

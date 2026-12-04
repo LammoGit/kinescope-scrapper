@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/yaronf/httpsign"
@@ -116,17 +117,22 @@ func signatureAuthMiddleware(app *app.App) gin.HandlerFunc {
 
 		verifier, err := httpsign.NewEd25519Verifier(
 			pubKey,
-			httpsign.NewVerifyConfig(),
+			httpsign.NewVerifyConfig().
+				SetSchemeFromRequest(func(req *http.Request) string {
+					if scheme := req.Header.Get("X-Forwarded-Proto"); scheme != "" {
+						return scheme
+					}
+					if req.TLS != nil {
+						return "https"
+					}
+					return "http"
+				}).
+				SetNotNewerThan(5*time.Minute).
+				SetNotOlderThan(5*time.Minute),
 			httpsign.Headers("@method", "@target-uri", "content-digest", "content-type"),
 		)
 		if err != nil {
 			c.AbortWithError(http.StatusInternalServerError, err)
-			return
-		}
-
-		msg, err := httpsign.NewMessage(httpsign.NewMessageConfig().WithRequest(c.Request))
-		if err != nil {
-			c.AbortWithError(http.StatusBadRequest, err)
 			return
 		}
 
@@ -135,12 +141,31 @@ func signatureAuthMiddleware(app *app.App) gin.HandlerFunc {
 			sigName = strings.TrimSpace(inputHeader[:idx])
 		}
 
-		if _, err := msg.Verify(sigName, *verifier); err != nil {
+		if err := httpsign.VerifyRequest(sigName, *verifier, c.Request); err != nil {
 			slog.Warn("Worker signature verification failed",
 				"method", method, "path", path, "workerID", workerId, "error", err)
 			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
+
+		contentDigest := c.GetHeader("Content-Digest")
+		if contentDigest == "" {
+			slog.Warn("Worker request is missing a content digest",
+				"method", method, "path", path, "workerID", workerId)
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+		if err := httpsign.ValidateContentDigestHeader(
+			[]string{contentDigest},
+			&c.Request.Body,
+			[]string{httpsign.DigestSha256},
+		); err != nil {
+			slog.Warn("Worker content digest verification failed",
+				"method", method, "path", path, "workerID", workerId, "error", err)
+			c.AbortWithStatus(http.StatusUnauthorized)
+			return
+		}
+
 		slog.Info("Authenticated worker request",
 			"method", method,
 			"path", path,

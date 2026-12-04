@@ -26,6 +26,7 @@ func randomWorker() domain.Worker {
 		},
 		Status:    crand.Text(),
 		PublicKey: ed25519.PublicKey(crand.Text()),
+		HostKey:   ed25519.PublicKey(crand.Text()),
 	}
 }
 
@@ -39,7 +40,8 @@ func equalWorkers(w1, w2 domain.Worker) bool {
 		w1.Config.Threads == w2.Config.Threads &&
 		w1.Config.StoragePath == w2.Config.StoragePath &&
 		w1.Status == w2.Status &&
-		bytes.Equal(w1.PublicKey, w2.PublicKey)
+		bytes.Equal(w1.PublicKey, w2.PublicKey) &&
+		bytes.Equal(w1.HostKey, w2.HostKey)
 }
 
 func TestWorkers(t *testing.T) {

@@ -72,7 +72,7 @@ func LoadServiceRouter(router gin.IRouter, app *app.App) {
 		}
 
 		ctx := c.Request.Context()
-		video, streamURL, err := app.Video.GetVideoByID(ctx, videoID)
+		video, streamURL, err := app.Video.GetVideoByID(ctx, videoID, s3PublicBase(c))
 		if err != nil {
 			utility.SendError(c, err)
 			return

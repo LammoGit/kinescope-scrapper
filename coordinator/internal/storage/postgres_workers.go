@@ -11,22 +11,25 @@ import (
 
 const workerColumns = `
 	id, name, host, ssh_port, ssh_user, ssh_key, threads, storage_path,
-	min_free_space_gb, status, public_key`
+	min_free_space_gb, status, public_key, host_key`
 
 func scanWorker(s rowScanner) (domain.Worker, error) {
 	var (
 		w         domain.Worker
 		publicKey []byte
+		hostKey   []byte
 	)
 	err := s.Scan(
 		&w.ID, &w.Config.Name, &w.Config.Host, &w.Config.SSHPort,
 		&w.Config.SSHUser, &w.Config.SSHKey, &w.Config.Threads,
 		&w.Config.StoragePath, &w.Config.MinFreeSpaceGB, &w.Status, &publicKey,
+		&hostKey,
 	)
 	if err != nil {
 		return domain.Worker{}, err
 	}
 	w.PublicKey = ed25519.PublicKey(publicKey)
+	w.HostKey = ed25519.PublicKey(hostKey)
 	return w, nil
 }
 
@@ -42,18 +45,21 @@ func (p *Postgres) SaveWorker(ctx context.Context, worker *domain.Worker) error 
 	if worker.PublicKey == nil {
 		worker.PublicKey = []byte{}
 	}
+	if worker.HostKey == nil {
+		worker.HostKey = []byte{}
+	}
 
 	if worker.ID == 0 {
 		err := p.db.QueryRowContext(ctx, `
 			INSERT INTO workers (
 				name, host, ssh_port, ssh_user, ssh_key, threads, storage_path,
-				min_free_space_gb, status, public_key
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+				min_free_space_gb, status, public_key, host_key
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			RETURNING id`,
 			worker.Config.Name, worker.Config.Host, worker.Config.SSHPort,
 			worker.Config.SSHUser, worker.Config.SSHKey, worker.Config.Threads,
 			worker.Config.StoragePath, worker.Config.MinFreeSpaceGB,
-			worker.Status, worker.PublicKey,
+			worker.Status, worker.PublicKey, worker.HostKey,
 		).Scan(&worker.ID)
 		return err
 	}
@@ -62,12 +68,12 @@ func (p *Postgres) SaveWorker(ctx context.Context, worker *domain.Worker) error 
 		UPDATE workers SET
 			name = $2, host = $3, ssh_port = $4, ssh_user = $5, ssh_key = $6,
 			threads = $7, storage_path = $8, min_free_space_gb = $9,
-			status = $10, public_key = $11
+			status = $10, public_key = $11, host_key = $12
 		WHERE id = $1`,
 		worker.ID, worker.Config.Name, worker.Config.Host, worker.Config.SSHPort,
 		worker.Config.SSHUser, worker.Config.SSHKey, worker.Config.Threads,
 		worker.Config.StoragePath, worker.Config.MinFreeSpaceGB,
-		worker.Status, worker.PublicKey,
+		worker.Status, worker.PublicKey, worker.HostKey,
 	)
 	if err != nil {
 		return err

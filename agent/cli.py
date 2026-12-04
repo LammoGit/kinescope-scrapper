@@ -12,7 +12,7 @@ def parser_interval(value: str):
             start, end = args[0], args[1]
             if start.isdigit() and end == "":
                 return (int(start), None)
-            if start.isdigit and end.isdigit:
+            if start.isdigit() and end.isdigit():
                 return (int(start), int(end))
     raise argparse.ArgumentTypeError(f"Неверный формат диапазона: {value}")
 

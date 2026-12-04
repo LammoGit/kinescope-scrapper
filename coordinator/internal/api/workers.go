@@ -4,12 +4,14 @@ import (
 	"context"
 	"coordinator/internal/app"
 	"coordinator/internal/domain"
+	"coordinator/internal/services"
 	"coordinator/internal/utility"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -38,7 +40,7 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			SSHPassword    string `json:"ssh_password" form:"ssh_password" binding:"omitempty"`
 			Threads        int    `json:"threads" form:"threads" binding:"required,gt=0"`
 			StoragePath    string `json:"storage_path" form:"storage_path" binding:"required,filepath"`
-			MinFreeSpaceGB int    `json:"min_free_space_gb" form:"min_free_space_gb" binding:"required,min=0"`
+			MinFreeSpaceGB int    `json:"min_free_space_gb" form:"min_free_space_gb" binding:"min=0"`
 		}
 
 		if err := c.ShouldBindJSON(&payload); err != nil {
@@ -56,37 +58,68 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		fileName := fmt.Sprintf("%s_%d.pem", safeName, time.Now().UnixNano())
 		sshKey := filepath.Join("/keys", fileName)
 
-		slog.Info("Starting provisioning")
 		ctx := c.Request.Context()
-		pubKey, err := app.Provisioning.Setup(
-			ctx,
-			payload.Host,
-			payload.SSHPort,
-			payload.SSHUser,
-			payload.SSHPassword,
-			sshKey,
-		)
+		config := domain.WorkerConfig{
+			Name:           payload.Name,
+			Host:           payload.Host,
+			SSHPort:        payload.SSHPort,
+			SSHUser:        payload.SSHUser,
+			SSHKey:         sshKey,
+			Threads:        payload.Threads,
+			StoragePath:    payload.StoragePath,
+			MinFreeSpaceGB: payload.MinFreeSpaceGB,
+		}
+
+		// The worker has to exist before the agent configuration is written
+		// because the configuration contains the worker identifier.
+		slog.Info("Creating new worker")
+		worker, err := app.Worker.CreateWorker(ctx, config, nil)
 		if err != nil {
 			utility.SendError(c, err)
 			return
 		}
 
-		slog.Info("Creating new worker")
-		worker, err := app.Worker.CreateWorker(
-			ctx,
-			domain.WorkerConfig{
-				Name:           payload.Name,
-				Host:           payload.Host,
-				SSHPort:        payload.SSHPort,
-				SSHUser:        payload.SSHUser,
-				SSHKey:         sshKey,
-				Threads:        payload.Threads,
-				StoragePath:    payload.StoragePath,
-				MinFreeSpaceGB: payload.MinFreeSpaceGB,
-			},
-			pubKey,
-		)
+		cleanup := func() {
+			if err := app.Worker.DeleteWorkerByID(context.Background(), worker.ID); err != nil {
+				slog.Error("Failed to remove partially provisioned worker", "workerID", worker.ID, "error", err)
+			}
+		}
+
+		provisionConfig := services.ProvisionConfig{
+			WorkerID:       worker.ID,
+			Name:           payload.Name,
+			CoordinatorURL: coordinatorBaseURL(c),
+			Host:           payload.Host,
+			SSHPort:        payload.SSHPort,
+			SSHUser:        payload.SSHUser,
+			Password:       payload.SSHPassword,
+			SSHKey:         sshKey,
+			StoragePath:    payload.StoragePath,
+			Threads:        payload.Threads,
+			MinFreeSpaceGB: payload.MinFreeSpaceGB,
+			CAFile:         os.Getenv("COORDINATOR_CA_FILE"),
+		}
+
+		slog.Info("Starting provisioning", "workerID", worker.ID)
+		result, err := app.Provisioning.Setup(ctx, provisionConfig)
 		if err != nil {
+			cleanup()
+			utility.SendError(c, err)
+			return
+		}
+
+		worker.PublicKey = result.SignatureKey
+		worker.HostKey = result.HostKey
+		worker.Status = domain.WorkerStatusIdle
+		if err := app.Worker.ReplaceWorkerByID(ctx, worker); err != nil {
+			cleanup()
+			utility.SendError(c, err)
+			return
+		}
+
+		slog.Info("Starting agent", "workerID", worker.ID)
+		if err := app.Provisioning.Start(ctx, provisionConfig, result); err != nil {
+			cleanup()
 			utility.SendError(c, err)
 			return
 		}
@@ -330,7 +363,7 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			return
 		}
 
-		link, err := app.Video.UploadLink(resourceID)
+		link, err := app.Video.UploadLink(resourceID, s3PublicBase(c))
 		if err != nil {
 			utility.SendError(c, err)
 			return
@@ -340,4 +373,39 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			"link": link,
 		})
 	})
+}
+
+// coordinatorBaseURL returns the URL workers should use to reach this coordinator.
+func coordinatorBaseURL(c *gin.Context) string {
+	if value := strings.TrimRight(os.Getenv("COORDINATOR_PUBLIC_URL"), "/"); value != "" {
+		return value
+	}
+
+	scheme := c.GetHeader("X-Forwarded-Proto")
+	if scheme == "" {
+		scheme = "http"
+		if c.Request.TLS != nil {
+			scheme = "https"
+		}
+	}
+
+	host := c.GetHeader("Host")
+	if host == "" {
+		host = c.Request.Host
+	}
+	return scheme + "://" + host
+}
+
+// s3PublicBase returns the gateway prefix browsers and workers use to reach S3.
+// An explicit S3_PUBLIC_URL takes precedence over the request-derived value.
+func s3PublicBase(c *gin.Context) string {
+	if os.Getenv("S3_PUBLIC_URL") != "" {
+		return ""
+	}
+	if os.Getenv("COORDINATOR_PUBLIC_URL") == "" &&
+		c.GetHeader("X-Forwarded-Proto") == "" &&
+		c.Request.TLS == nil {
+		return ""
+	}
+	return strings.TrimRight(coordinatorBaseURL(c), "/") + "/s3"
 }

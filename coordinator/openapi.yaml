@@ -3824,6 +3824,7 @@ components:
         - config
         - status
         - public_key
+        - host_key
       properties:
         id:
           $ref: '#/components/schemas/WorkerId'
@@ -3833,6 +3834,11 @@ components:
           $ref: '#/components/schemas/WorkerStatus'
         public_key:
           description: Ed25519 public key used to verify the worker's HTTP signatures, base64-encoded.
+          type: string
+          format: byte
+          example: AjVG2rNy/KYH6vcq6Uuekw==
+        host_key:
+          description: Ed25519 public key of the worker's SSH server, base64-encoded.
           type: string
           format: byte
           example: AjVG2rNy/KYH6vcq6Uuekw==
@@ -3849,6 +3855,7 @@ components:
           min_free_space_gb: 50
         status: idle
         public_key: AjVG2rNy/KYH6vcq6Uuekw==
+        host_key: AjVG2rNy/KYH6vcq6Uuekw==
 
     WorkerRegister:
       description: Request body sent by a user to register and provision a worker.

@@ -282,6 +282,36 @@ func (j *Job) DeleteRanges(rids ...int) {
 	})
 }
 
+// AllRangesCompleted reports whether completed ranges cover the whole finite job range.
+func (j *Job) AllRangesCompleted() bool {
+	if j.Config.Range.To <= 0 || len(j.Ranges) == 0 {
+		return false
+	}
+
+	ranges := slices.Clone(j.Ranges)
+	slices.SortFunc(ranges, func(a, b Range) int {
+		if a.RangeStart == b.RangeStart {
+			return cmp.Compare(a.ID, b.ID)
+		}
+		return cmp.Compare(a.RangeStart, b.RangeStart)
+	})
+
+	cursor := j.Config.Range.From
+	for _, r := range ranges {
+		if r.RangeEnd < cursor {
+			continue
+		}
+		if r.RangeStart > cursor || r.Status != JobStatusCompleted {
+			return false
+		}
+		cursor = r.RangeEnd + 1
+		if cursor > j.Config.Range.To {
+			return true
+		}
+	}
+	return false
+}
+
 // ClaimNextRange attempts to lease a range to a worker
 func (j *Job) ClaimNextRange(workerID int, leaseTTL time.Duration) (Range, error) {
 	if j.Status == JobStatusCompleted {

@@ -1,6 +1,5 @@
-from connection import SiteConnection
-import re
 import asyncio
+import re
 
 
 class KinescopeParser:
@@ -45,6 +44,8 @@ class KinescopeParser:
                     print(f"[{agent_name} status]: found for {url}")
                     return [m3u8_url, video_name, video_description, thumbnail_url]
 
+        return None
+
     async def download_video(
         self, connection, m3u8_url, dir_name, agent_name, semaphore=None
     ):
@@ -69,8 +70,12 @@ class KinescopeParser:
             if not video_url or not audio_url:
                 return False
 
-            connection.download_media(video_url, catalog + quality, "video.mp4")
-            connection.download_media(audio_url, catalog + quality, "audio.mp4")
+            connection.download_media(
+                video_url.group(), catalog + quality, "video.mp4"
+            )
+            connection.download_media(
+                audio_url.group(), catalog + quality, "audio.mp4"
+            )
             return True
 
         async def run_quality(quality):

@@ -44,7 +44,8 @@ func FuzzWorkerClone(f *testing.F) {
 		"id": 153,
 		"config": %s,
 		"status": "idle",
-		"public_key": "AjVG2rNy/KYH6vcq6Uuekw=="
+		"public_key": "AjVG2rNy/KYH6vcq6Uuekw==",
+		"host_key": "AjVG2rNy/KYH6vcq6Uuekw=="
 	}`, workerConfigJSON))
 
 	f.Fuzz(func(t *testing.T, data []byte) {

@@ -147,7 +147,7 @@ func (p *Postgres) SaveJob(ctx context.Context, job *domain.Job) error {
 			job.Config.Name, job.Config.Range.From, job.Config.Range.To,
 			job.Config.RequestTimeout, job.Config.MaxTries, job.Config.GlobalRateLimitRPS,
 			job.Config.StopOnConsecutiveMissing, job.Status, job.Paused,
-			nullableTime(job.Expiration), workers, servers,
+			job.Expiration, workers, servers,
 		).Scan(&id)
 		if err != nil {
 			return err
@@ -172,7 +172,7 @@ func (p *Postgres) SaveJob(ctx context.Context, job *domain.Job) error {
 		job.ID, job.Config.Name, job.Config.Range.From, job.Config.Range.To,
 		job.Config.RequestTimeout, job.Config.MaxTries, job.Config.GlobalRateLimitRPS,
 		job.Config.StopOnConsecutiveMissing, job.Status, job.Paused,
-		nullableTime(job.Expiration), workers, servers,
+		job.Expiration, workers, servers,
 	)
 	if err != nil {
 		return err
@@ -313,7 +313,6 @@ func (p *Postgres) SaveRange(ctx context.Context, rangeBlock *domain.Range) erro
 			rangeBlock.Status = domain.JobStatusCreated
 		}
 		rangeBlock.UpdatedAt = now
-		rangeBlock.LeasedBy = 0
 
 		var id int
 		err := p.db.QueryRowContext(ctx, `

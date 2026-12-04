@@ -31,7 +31,7 @@ type WorkerConfig struct {
 	SSHKey         string `json:"ssh_key" form:"ssh_key" binding:"required,filepath"`
 	Threads        int    `json:"threads" form:"threads" binding:"required,gt=0"`
 	StoragePath    string `json:"storage_path" form:"storage_path" binding:"required,dirpath"`
-	MinFreeSpaceGB int    `json:"min_free_space_gb" form:"min_free_space_gb" binding:"required,min=0"`
+	MinFreeSpaceGB int    `json:"min_free_space_gb" form:"min_free_space_gb" binding:"min=0"`
 }
 
 // Worker represents a registered worker and its current state
@@ -40,6 +40,7 @@ type Worker struct {
 	Config    WorkerConfig      `json:"config" form:"config" binding:"required"`
 	Status    string            `json:"status" form:"status" binding:"required,oneof=idle off upgrading working"`
 	PublicKey ed25519.PublicKey `json:"public_key" form:"public_key" binding:"required"`
+	HostKey   ed25519.PublicKey `json:"host_key" form:"host_key" binding:"required"`
 }
 
 // Clone creates a deep-copy of the calling WorkerConfig
@@ -52,5 +53,6 @@ func (w Worker) Clone() Worker {
 	clone := w
 	clone.Config = w.Config.Clone()
 	clone.PublicKey = slices.Clone(w.PublicKey)
+	clone.HostKey = slices.Clone(w.HostKey)
 	return clone
 }

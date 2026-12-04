@@ -9,3 +9,4 @@ build*
 node_modules/
 agent/__pycache__
 downloads/
+agent-data/

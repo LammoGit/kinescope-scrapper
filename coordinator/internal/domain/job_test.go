@@ -556,3 +556,37 @@ func FuzzRangeClone(f *testing.F) {
 		}
 	})
 }
+
+func TestAllRangesCompleted(t *testing.T) {
+	job := func(from, to int, ranges ...domain.Range) domain.Job {
+		return domain.Job{
+			Config: domain.JobConfig{Range: domain.JobRange{From: from, To: to}},
+			Ranges: ranges,
+		}
+	}
+	completed := func(start, end int) domain.Range {
+		return domain.Range{RangeStart: start, RangeEnd: end, Status: domain.JobStatusCompleted}
+	}
+
+	tests := []struct {
+		name string
+		job  domain.Job
+		want bool
+	}{
+		{"empty", job(10, 20), false},
+		{"open ended", job(10, 0, completed(10, 20)), false},
+		{"single completed", job(10, 20, completed(10, 20)), true},
+		{"different completed blocks", job(10, 30, completed(21, 30), completed(10, 20)), true},
+		{"gap", job(10, 30, completed(10, 15), completed(20, 30)), false},
+		{"unfinished block", job(10, 20, domain.Range{RangeStart: 10, RangeEnd: 20, Status: domain.JobStatusRunning}), false},
+		{"tail missing", job(10, 30, completed(10, 20)), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.job.AllRangesCompleted(); got != tt.want {
+				t.Fatalf("AllRangesCompleted() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
