@@ -9,6 +9,7 @@ import (
 // IWorkerRepository stores registered workers
 type IWorkerRepository interface {
 	SaveWorker(ctx context.Context, worker *Worker) error
+	UpdateWorkerStatus(ctx context.Context, workerID int, status string) error
 	GetWorkerByID(ctx context.Context, workerID int) (Worker, error)
 	GetWorkers(ctx context.Context) ([]Worker, error)
 	DeleteWorkerByID(ctx context.Context, workerID int) error
@@ -39,6 +40,7 @@ type Worker struct {
 	ID        int               `json:"id" form:"id" binding:"required,min=1"`
 	Config    WorkerConfig      `json:"config" form:"config" binding:"required"`
 	Status    string            `json:"status" form:"status" binding:"required,oneof=idle off upgrading working"`
+	Version   string            `json:"version" form:"version"`
 	PublicKey ed25519.PublicKey `json:"public_key" form:"public_key" binding:"required"`
 }
 

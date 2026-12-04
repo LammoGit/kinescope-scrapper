@@ -181,6 +181,17 @@ func LoadStreamRouter(router gin.IRouter, app *app.App) {
 		})
 	})
 
+	// Channel for user to receive video updates
+	user.GET("/videos", func(c *gin.Context) {
+		app.Hub.ServeSSE(c, []string{"video-*"}, func() ([]sse.SSEMessage, bool) {
+			videos, err := app.Video.GetRecommended(c.Request.Context(), 1000, 0)
+			if err != nil {
+				return nil, false
+			}
+			return []sse.SSEMessage{{Event: "video.update", Data: videos}}, true
+		})
+	})
+
 	// Channel for user to receive events
 	user.GET("/events", func(c *gin.Context) {
 		var topics []string

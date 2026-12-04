@@ -42,10 +42,11 @@ type S3Storage struct {
 type VideoService struct {
 	storage st.Storage
 	s3      *S3Storage
+	hub     *sse.Hub
 }
 
 // NewVideoService creates a new VideoService
-func NewVideoService(_ context.Context, _ *sse.Hub, storage st.Storage, s3URL, s3Region, s3Bucket, s3AccessKey, s3SecretKey string) (*VideoService, error) {
+func NewVideoService(_ context.Context, hub *sse.Hub, storage st.Storage, s3URL, s3Region, s3Bucket, s3AccessKey, s3SecretKey string) (*VideoService, error) {
 	if storage == nil {
 		return nil, ErrVideoStorageUnavailable
 	}
@@ -58,7 +59,16 @@ func NewVideoService(_ context.Context, _ *sse.Hub, storage st.Storage, s3URL, s
 	return &VideoService{
 		storage: storage,
 		s3:      s3,
+		hub:     hub,
 	}, nil
+}
+
+// publish sends a video change to the live stream subscribers
+func (s *VideoService) publish(event string, data any) {
+	if s.hub == nil {
+		return
+	}
+	s.hub.PublishAll([]string{"video-*"}, sse.SSEMessage{Event: event, Data: data})
 }
 
 // StorageKey returns the bucket and object key a resource is stored under
@@ -105,6 +115,95 @@ func (s *VideoService) GetVideosByJobID(ctx context.Context, jobID int) ([]domai
 // AddVideo stores a video
 func (s *VideoService) AddVideo(ctx context.Context, video domain.Video) error {
 	return s.storage.AddVideo(ctx, &video)
+}
+
+// RegisterDiscovered stores metadata of a video found by a parse job
+func (s *VideoService) RegisterDiscovered(ctx context.Context, jobID int, title, sourceURL, downloadURL string) (domain.Video, bool, error) {
+	existing, err := s.storage.GetVideosByJobID(ctx, jobID)
+	if err != nil {
+		return domain.Video{}, false, err
+	}
+	for _, video := range existing {
+		if video.Metadata.SourceURL == sourceURL {
+			return video, false, nil
+		}
+	}
+
+	video := domain.Video{
+		JobID: jobID,
+		Metadata: domain.VideoMetadata{
+			Title:       title,
+			SourceURL:   sourceURL,
+			DownloadURL: downloadURL,
+			FoundAt:     time.Now(),
+			MimeType:    "application/vnd.apple.mpegurl",
+			Status:      "found",
+		},
+		StorageMetadata: domain.VideoStorageMetadata{
+			BucketName: s.s3.bucket,
+		},
+	}
+	if err := s.storage.AddVideo(ctx, &video); err != nil {
+		return domain.Video{}, false, err
+	}
+	s.publish("video.update", video)
+	return video, true, nil
+}
+
+// CompleteDownload records a video object uploaded to S3
+func (s *VideoService) CompleteDownload(ctx context.Context, serverName string, videoID, fileSize int, mimeType, checksum, localPath string) (domain.Video, error) {
+	video, err := s.storage.GetVideoByID(ctx, videoID)
+	if err != nil {
+		return video, err
+	}
+
+	video.Metadata.DownloadedAt = time.Now()
+	video.Metadata.FileSize = fileSize
+	video.Metadata.MimeType = mimeType
+	video.Metadata.Status = "done"
+	video.StorageMetadata.BucketName = s.s3.bucket
+	video.StorageMetadata.ObjectKey = strconv.Itoa(videoID)
+	video.StorageMetadata.Checksum = checksum
+	video.StorageMetadata.ServerName = serverName
+	video.StorageMetadata.LocalPath = localPath
+
+	if err := s.storage.UpdateVideo(ctx, &video); err != nil {
+		return video, err
+	}
+	s.publish("video.update", video)
+	return video, nil
+}
+
+// MarkDownloadFailed marks a video download as failed
+func (s *VideoService) MarkDownloadFailed(ctx context.Context, videoID int) error {
+	video, err := s.storage.GetVideoByID(ctx, videoID)
+	if err != nil {
+		return err
+	}
+	video.Metadata.Status = "error"
+	if err := s.storage.UpdateVideo(ctx, &video); err != nil {
+		return err
+	}
+	s.publish("video.update", video)
+	return nil
+}
+
+// DeleteVideo removes a video by its identifier
+func (s *VideoService) DeleteVideo(ctx context.Context, id int) error {
+	if err := s.storage.DeleteVideoByID(ctx, id); err != nil {
+		return err
+	}
+	s.publish("video.delete", map[string]int{"id": id})
+	return nil
+}
+
+// DeleteVideos removes every video with one of the given identifiers
+func (s *VideoService) DeleteVideos(ctx context.Context, ids []int) error {
+	if err := s.storage.DeleteVideosByIDs(ctx, ids); err != nil {
+		return err
+	}
+	s.publish("video.delete", map[string]any{"ids": ids})
+	return nil
 }
 
 // Search returns videos matching the query

@@ -10,4 +10,5 @@ var (
 	ErrEmailIsTaken        = utility.NewConflictError("user with this email already exists")
 	ErrVideoNotFoundByID   = utility.NewNotFoundError("video with given id doesn't exist")
 	ErrWorkerNotFoundByID  = utility.NewNotFoundError("worker with given id doesn't exist")
+	ErrViewNotFoundByID    = utility.NewNotFoundError("view with given id doesn't exist")
 )

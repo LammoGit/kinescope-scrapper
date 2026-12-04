@@ -83,8 +83,8 @@ func TestJob(t *testing.T) {
 		}
 
 		clone.Stop()
-		if clone.Status != domain.JobStatusStopped || !clone.Paused || len(clone.Workers) != 0 || len(clone.Ranges) != 0 {
-			t.Fatalf("expected stopped state with cleared workers & ranges, got %+v", clone)
+		if clone.Status != domain.JobStatusStopped || !clone.Paused || len(clone.Workers) == 0 || len(clone.Ranges) == 0 {
+			t.Fatalf("expected stopped state with preserved workers & ranges, got %+v", clone)
 		}
 
 		clone.Start()

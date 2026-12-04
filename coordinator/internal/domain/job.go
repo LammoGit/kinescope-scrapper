@@ -15,6 +15,7 @@ var (
 	ErrRangeIsCompleted        = utility.NewConflictError("range is already completed")
 	ErrJobIsCompleted          = utility.NewConflictError("job is already completed")
 	ErrWorkerDoesNotLeaseRange = utility.NewConflictError("range isn't leased by the worker with the given id")
+	ErrRangeReleased           = utility.NewConflictError("range is no longer leased by this worker")
 )
 
 // IJobRepository stores scraping jobs and their state
@@ -33,6 +34,12 @@ type IJobRepository interface {
 	DeleteRangesByJobID(ctx context.Context, jobID int) error
 	RenewLeases(ctx context.Context, workerID int, ttl time.Duration) error
 }
+
+// Job types
+const (
+	JobTypeParse    string = "parse"
+	JobTypeDownload string = "download"
+)
 
 // Job statuses
 const (
@@ -61,7 +68,31 @@ type JobConfig struct {
 	MaxTries                 int            `json:"max_tries" form:"max_retries" binding:"omitempty,min=0"`
 	GlobalRateLimitRPS       int            `json:"global_rate_limit_rps" form:"global_rate_limit_rps" binding:"omitempty,min=0"`
 	StopOnConsecutiveMissing int            `json:"stop_on_consecutive_missing" form:"stop_on_consecutive_missing" binding:"omitempty,min=0"`
+	TimeLimitSeconds         int            `json:"time_limit_seconds" form:"time_limit_seconds" binding:"omitempty,min=0"`
+	MaxIdentifiers           int            `json:"max_identifiers" form:"max_identifiers" binding:"omitempty,min=0"`
 	Servers                  []WorkerConfig `json:"servers" form:"servers" binding:"omitempty"`
+
+	// Type is the kind of work the job performs, empty means parse
+	Type string `json:"type" form:"type" binding:"omitempty,oneof=parse download"`
+	// Strategy is the source selection used by download jobs
+	Strategy string `json:"strategy" form:"strategy" binding:"omitempty"`
+	// Workers optionally pins the job to explicit worker ids
+	Workers []int `json:"workers" form:"workers" binding:"omitempty"`
+	// Priority orders queued jobs, lower values start first
+	Priority int `json:"priority" form:"priority" binding:"omitempty,min=0"`
+	// BlockSize is the number of identifiers leased to one worker at a time
+	BlockSize int `json:"block_size" form:"block_size" binding:"omitempty,min=1,max=100000"`
+	// Items are the videos a download job processes
+	Items []JobItem `json:"items" form:"items" binding:"omitempty"`
+}
+
+// JobItem is a single video a download job processes
+type JobItem struct {
+	VideoID  int    `json:"video_id" form:"video_id" binding:"required,min=1"`
+	Status   string `json:"status" form:"status" binding:"omitempty"`
+	Bytes    int    `json:"bytes" form:"bytes" binding:"omitempty,min=0"`
+	Speed    int    `json:"speed" form:"speed" binding:"omitempty,min=0"`
+	ServerID int    `json:"server_id" form:"server_id" binding:"omitempty,min=0"`
 }
 
 // Range is a contiguous block of identifiers leased to a single worker
@@ -88,12 +119,30 @@ type Job struct {
 	Status     string    `json:"status" form:"status" binding:"required,oneof=created validating running pausing paused stopping stopped completed failed"`
 	Paused     bool      `json:"paused" form:"paused" binding:"omitempty"`
 	Expiration time.Time `json:"expiration" form:"expiration" binding:"omitempty"`
+	Found      int       `json:"found" form:"found" binding:"omitempty,min=0"`
+	CreatedAt  time.Time `json:"created_at" form:"created_at" binding:"omitempty"`
+	StartedAt  time.Time `json:"started_at" form:"started_at" binding:"omitempty"`
+	FinishedAt time.Time `json:"finished_at" form:"finished_at" binding:"omitempty"`
+}
+
+// Type returns the normalized job type, parse is the default
+func (j Job) Type() string {
+	if j.Config.Type == "" {
+		return JobTypeParse
+	}
+	return j.Config.Type
+}
+
+// IsDownload reports whether the job downloads videos instead of scraping identifiers
+func (j Job) IsDownload() bool {
+	return j.Type() == JobTypeDownload
 }
 
 // Clone creates a deep-copy of the calling JobConfig
 func (jc JobConfig) Clone() JobConfig {
 	clone := jc
 	clone.Servers = slices.Clone(jc.Servers)
+	clone.Items = slices.Clone(jc.Items)
 	return clone
 }
 
@@ -168,6 +217,7 @@ func (r *Range) Release() {
 func (r *Range) Complete() {
 	r.LeasedBy = 0
 	r.LeaseExpiresAt = time.Time{}
+	r.NextID = r.RangeEnd + 1
 	r.Status = JobStatusCompleted
 	r.UpdatedAt = time.Now()
 }
@@ -222,6 +272,10 @@ func (j *Job) DeassignWorkers(ws ...int) {
 func (j *Job) Start() {
 	j.Status = JobStatusRunning
 	j.Paused = false
+	if j.StartedAt.IsZero() {
+		j.StartedAt = time.Now()
+	}
+	j.FinishedAt = time.Time{}
 }
 
 // Pause moves a job into the paused state
@@ -236,17 +290,19 @@ func (j *Job) Resume() {
 	j.Paused = false
 }
 
-// Stop moves a job into the stopped state
+// Stop moves a job into the stopped state and keeps checkpoints for history
 func (j *Job) Stop() {
 	j.Status = JobStatusStopped
 	j.Paused = true
-	j.DeassignWorkers()
-	j.Ranges = nil
+	j.FinishedAt = time.Now()
 }
 
 // AddRange adds new range to id
 func (j *Job) AddRange(r Range) error {
-	if r.RangeStart < j.Config.Range.From || r.RangeEnd > j.Config.Range.To {
+	if r.RangeStart < j.Config.Range.From {
+		return ErrRangeIsOutsideOfJob
+	}
+	if j.Config.Range.To > 0 && r.RangeEnd > j.Config.Range.To {
 		return ErrRangeIsOutsideOfJob
 	}
 	if j.rangeTaken(r.RangeStart, r.RangeEnd) {
@@ -302,7 +358,7 @@ func (j *Job) ClaimNextRange(workerID int, leaseTTL time.Duration) (Range, error
 		if r.Status == JobStatusCompleted || r.Exhausted() {
 			continue
 		}
-		if !r.LeaseExpired(now) {
+		if !r.LeaseExpired(now) && r.LeasedBy != workerID {
 			continue
 		}
 		r.Lease(workerID, leaseTTL)
@@ -311,7 +367,10 @@ func (j *Job) ClaimNextRange(workerID int, leaseTTL time.Duration) (Range, error
 
 	cursor := j.Config.Range.From
 	gapEnd := j.Config.Range.To
-	maxSize := 1000
+	maxSize := j.Config.BlockSize
+	if maxSize <= 0 {
+		maxSize = 1000
+	}
 	open := j.Config.Range.To <= 0
 	tail := true
 

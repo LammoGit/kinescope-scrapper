@@ -1091,7 +1091,8 @@ paths:
       summary: Send a heartbeat to prolong the worker-coordinator connection
       description: >
         Sent by the worker agent. An optional metrics snapshot can be included
-        under `metrics`. A heartbeat renews the leases held by the worker.
+        under `metrics` and the agent build under `version`. A heartbeat renews
+        the leases held by the worker.
       tags:
         - agent
         - signed
@@ -1107,6 +1108,10 @@ paths:
               properties:
                 metrics:
                   $ref: '#/components/schemas/WorkerMetrics'
+                version:
+                  description: Agent build version reported by the worker.
+                  type: string
+                  example: 2.0.0
             examples:
               minimal:
                 summary: Heartbeat with metrics
@@ -3393,6 +3398,25 @@ components:
           format: int32
           minimum: 0
           example: 5
+        block_size:
+          description: Number of identifiers leased to a worker at a time.
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100000
+          example: 1000
+        time_limit_seconds:
+          description: Stop the job after this many seconds, zero disables the limit.
+          type: integer
+          format: int32
+          minimum: 0
+          example: 0
+        max_identifiers:
+          description: Maximum number of identifiers to process, zero disables the limit.
+          type: integer
+          format: int32
+          minimum: 0
+          example: 500000
         servers:
           description: Worker configurations attached to the job.
           type: array
@@ -3460,6 +3484,25 @@ components:
           format: int32
           minimum: 0
           example: 5
+        block_size:
+          description: Number of identifiers leased to a worker at a time.
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 100000
+          example: 1000
+        time_limit_seconds:
+          description: Stop the job after this many seconds, zero disables the limit.
+          type: integer
+          format: int32
+          minimum: 0
+          example: 0
+        max_identifiers:
+          description: Maximum number of identifiers to process, zero disables the limit.
+          type: integer
+          format: int32
+          minimum: 0
+          example: 500000
         servers:
           description: Worker configurations attached to the job.
           type: array
@@ -3831,6 +3874,10 @@ components:
           $ref: '#/components/schemas/WorkerConfig'
         status:
           $ref: '#/components/schemas/WorkerStatus'
+        version:
+          description: Agent version reported in the last heartbeat.
+          type: string
+          example: 2.0.0
         public_key:
           description: Ed25519 public key used to verify the worker's HTTP signatures, base64-encoded.
           type: string
@@ -3919,6 +3966,10 @@ components:
           $ref: '#/components/schemas/WorkerConfigUpdate'
         status:
           $ref: '#/components/schemas/WorkerStatus'
+        version:
+          description: Agent version reported in the last heartbeat.
+          type: string
+          example: 2.0.0
         public_key:
           description: New Ed25519 public key, base64-encoded.
           type: string

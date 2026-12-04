@@ -8,10 +8,13 @@ import (
 // IVideoRepository stores downloaded videos
 type IVideoRepository interface {
 	AddVideo(ctx context.Context, video *Video) error
+	UpdateVideo(ctx context.Context, video *Video) error
 	GetVideos(ctx context.Context, limit, offset int) ([]Video, error)
 	GetVideoByID(ctx context.Context, id int) (Video, error)
 	GetVideosByJobID(ctx context.Context, jobID int) ([]Video, error)
 	GetVideosByQuery(ctx context.Context, query string, limit, offset int) ([]Video, error)
+	DeleteVideoByID(ctx context.Context, id int) error
+	DeleteVideosByIDs(ctx context.Context, ids []int) error
 }
 
 // VideoMetadata contains the metadata of a downloaded video

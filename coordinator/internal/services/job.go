@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -50,8 +52,23 @@ func NewJobService(ctx context.Context, hub *sse.Hub, storage st.Storage) (*JobS
 
 // CreateJob creates a job together with the ranges it processes
 func (s *JobService) CreateJob(ctx context.Context, config domain.JobConfig) (domain.Job, error) {
-	job := domain.Job{Config: config, Status: domain.JobStatusCreated}
-	err := s.storage.SaveJob(ctx, &job)
+	if config.Type == "" {
+		config.Type = domain.JobTypeParse
+	}
+	if config.Type == domain.JobTypeDownload {
+		config.Range = domain.JobRange{From: 1, To: len(config.Items)}
+	} else if config.MaxIdentifiers > 0 {
+		limitTo := config.Range.From + config.MaxIdentifiers - 1
+		if config.Range.To <= 0 || config.Range.To > limitTo {
+			config.Range.To = limitTo
+		}
+	}
+	workers, err := s.resolveJobWorkers(ctx, config)
+	if err != nil {
+		return domain.Job{}, err
+	}
+	job := domain.Job{Config: config, Workers: workers, Status: domain.JobStatusCreated, CreatedAt: time.Now()}
+	err = s.storage.SaveJob(ctx, &job)
 	result := "success"
 	code := 200
 	msg := "job is created successfully"
@@ -62,9 +79,77 @@ func (s *JobService) CreateJob(ctx context.Context, config domain.JobConfig) (do
 	} else {
 		s.publish("job.create", job)
 		slog.Info("Job created", "jobID", job.ID, "name", job.Config.Name)
+		s.signal()
 	}
 	s.record(ctx, job.ID, "create", result, code, msg)
 	return job, err
+}
+
+// resolveJobWorkers maps the requested strategy or server list to worker ids
+func (s *JobService) resolveJobWorkers(ctx context.Context, config domain.JobConfig) ([]int, error) {
+	if len(config.Workers) > 0 {
+		seen := map[int]struct{}{}
+		ids := make([]int, 0, len(config.Workers))
+		for _, workerID := range config.Workers {
+			if workerID <= 0 {
+				continue
+			}
+			if _, ok := seen[workerID]; ok {
+				continue
+			}
+			if _, err := s.storage.GetWorkerByID(ctx, workerID); err != nil {
+				return nil, utility.NewValidationError("selected worker does not exist")
+			}
+			seen[workerID] = struct{}{}
+			ids = append(ids, workerID)
+		}
+		if len(ids) > 0 {
+			return ids, nil
+		}
+	}
+	if len(config.Servers) == 0 {
+		strategy := strings.TrimSpace(config.Strategy)
+		if strategy == "" || strings.EqualFold(strategy, "all") || strings.EqualFold(strategy, "auto") {
+			return nil, nil
+		}
+		workerID, err := strconv.Atoi(strategy)
+		if err != nil || workerID <= 0 {
+			return nil, utility.NewValidationError("strategy must be all, auto or a worker id")
+		}
+		if _, err := s.storage.GetWorkerByID(ctx, workerID); err != nil {
+			return nil, utility.NewValidationError("selected worker does not exist")
+		}
+		return []int{workerID}, nil
+	}
+
+	workers, err := s.storage.GetWorkers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]int, len(workers))
+	byHost := make(map[string]int, len(workers))
+	for _, worker := range workers {
+		byName[worker.Config.Name] = worker.ID
+		byHost[worker.Config.Host] = worker.ID
+	}
+
+	ids := make([]int, 0, len(config.Servers))
+	seen := make(map[int]struct{}, len(config.Servers))
+	for _, server := range config.Servers {
+		workerID, ok := byName[server.Name]
+		if !ok {
+			workerID, ok = byHost[server.Host]
+		}
+		if !ok {
+			return nil, utility.NewValidationError("server " + server.Name + " is not registered")
+		}
+		if _, duplicate := seen[workerID]; duplicate {
+			continue
+		}
+		seen[workerID] = struct{}{}
+		ids = append(ids, workerID)
+	}
+	return ids, nil
 }
 
 // GetJobs returns every job
@@ -168,11 +253,25 @@ func (s *JobService) changeState(ctx context.Context, id int, operation, message
 		job.Resume()
 	case "stop":
 		job.Stop()
+		for idx := range job.Ranges {
+			job.Ranges[idx].Release()
+		}
 	}
 
 	err = s.storage.SaveJob(ctx, &job)
+
+	// A stopped job releases active leases but keeps checkpoints for history
+	if err == nil && operation == "stop" {
+		for idx := range job.Ranges {
+			if releaseErr := s.storage.SaveRange(ctx, &job.Ranges[idx]); releaseErr != nil {
+				slog.Error("Failed to release job range", "jobID", id, "rangeID", job.Ranges[idx].ID, "error", releaseErr)
+			}
+		}
+	}
+
 	if err == nil {
 		slog.Info("Job state changed", "jobID", id, "operation", operation, "state", job.Status)
+		s.signal()
 	}
 
 	// Log state change event
@@ -226,13 +325,18 @@ func (s *JobService) publish(event string, job domain.Job) {
 
 // record logs job event and publishes message to the hub
 func (s *JobService) record(ctx context.Context, id int, operation string, result string, code int, message string) error {
+	return s.recordEvent(ctx, id, 0, 0, operation, result, code, message)
+}
+
+// recordEvent stores an event with the worker and range it belongs to
+func (s *JobService) recordEvent(ctx context.Context, jobID, workerID, rangeID int, operation, result string, code int, message string) error {
 	event := domain.Event{
 		Time:       time.Now(),
 		Level:      domain.EventLevelInfo,
 		Component:  "Job service",
-		JobID:      id,
-		WorkerID:   0,
-		RangeID:    0,
+		JobID:      jobID,
+		WorkerID:   workerID,
+		RangeID:    rangeID,
 		ResourceID: 0,
 		Operation:  operation,
 		Result:     result,
@@ -247,7 +351,7 @@ func (s *JobService) record(ctx context.Context, id int, operation string, resul
 
 	if s.hub != nil {
 		s.hub.PublishAll(
-			[]string{"events-*", fmt.Sprintf("events-job-%d", id)},
+			[]string{"events-*", fmt.Sprintf("events-job-%d", jobID)},
 			sse.SSEMessage{Event: "event", Data: event},
 		)
 	}
@@ -256,9 +360,13 @@ func (s *JobService) record(ctx context.Context, id int, operation string, resul
 
 // run waits for scheduling requests and assigns available ranges
 func (s *JobService) run(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-s.scheduleCh:
+			s.assignAvailableRanges(ctx)
+		case <-ticker.C:
 			s.assignAvailableRanges(ctx)
 		case <-ctx.Done():
 			return
@@ -283,10 +391,6 @@ func (s *JobService) assignAvailableRanges(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(s.leasers) == 0 {
-		return
-	}
-
 	jobs, err := s.storage.GetJobs(ctx)
 	if err != nil {
 		return
@@ -295,11 +399,28 @@ func (s *JobService) assignAvailableRanges(ctx context.Context) {
 	type candidate struct {
 		id       int
 		idx      int
+		priority int
 		finishIn time.Duration
 	}
 	candidates := make([]candidate, 0, len(jobs))
 	for idx, job := range jobs {
-		if job.Status != domain.JobStatusRunning || job.Paused {
+		if job.Status == domain.JobStatusRunning && !job.Paused && job.Config.TimeLimitSeconds > 0 &&
+			!job.StartedAt.IsZero() && time.Since(job.StartedAt) >= time.Duration(job.Config.TimeLimitSeconds)*time.Second {
+			job.Stop()
+			for i := range job.Ranges {
+				job.Ranges[i].Release()
+			}
+			if err := s.storage.SaveJob(ctx, &job); err == nil {
+				for i := range job.Ranges {
+					_ = s.storage.SaveRange(ctx, &job.Ranges[i])
+				}
+				jobs[idx] = job
+				s.publish("job.update", job)
+				_ = s.recordEvent(ctx, job.ID, 0, 0, "time_limit", "success", 200, "job stopped by the time limit")
+			}
+			continue
+		}
+		if job.Status != domain.JobStatusRunning || job.Paused || job.IsDownload() {
 			continue
 		}
 
@@ -337,12 +458,18 @@ func (s *JobService) assignAvailableRanges(ctx context.Context) {
 		} else {
 			ttf = time.Duration(1<<62 - 1)
 		}
-		candidates = append(candidates, candidate{job.ID, idx, ttf})
+		candidates = append(candidates, candidate{job.ID, idx, job.Config.Priority, ttf})
 	}
 	if len(candidates) == 0 {
 		return
 	}
+	if len(s.leasers) == 0 {
+		return
+	}
 	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].priority != candidates[j].priority {
+			return candidates[i].priority < candidates[j].priority
+		}
 		if candidates[i].finishIn != candidates[j].finishIn {
 			return candidates[i].finishIn > candidates[j].finishIn
 		}
@@ -374,31 +501,40 @@ func (s *JobService) assignAvailableRanges(ctx context.Context) {
 		}
 
 		for _, c := range candidates {
+			if assigned := jobs[c.idx].Workers; len(assigned) > 0 && !slices.Contains(assigned, workerID) {
+				continue
+			}
 			draft := jobs[c.idx].Clone()
 			claimed, err := draft.ClaimNextRange(workerID, s.leaseTime)
 			if err != nil {
 				continue
 			}
 
-			if err := s.storage.SaveJob(ctx, &draft); err != nil {
+			// Persist the range separately, a new range gets its identifier here
+			if err := s.storage.SaveRange(ctx, &claimed); err != nil {
 				continue
 			}
 
-			var savedRange *domain.Range
+			// Mirror the stored range back into the draft before saving the job
 			for i := range draft.Ranges {
 				if draft.Ranges[i].RangeStart == claimed.RangeStart && draft.Ranges[i].RangeEnd == claimed.RangeEnd {
-					savedRange = &draft.Ranges[i]
+					draft.Ranges[i] = claimed
 					break
 				}
 			}
 
+			if err := s.storage.SaveJob(ctx, &draft); err != nil {
+				continue
+			}
+
 			select {
-			case ch <- *savedRange:
+			case ch <- claimed:
 				jobs[c.idx] = draft
 				delete(s.leasers, workerID)
+				_ = s.recordEvent(ctx, claimed.JobID, workerID, claimed.ID, "lease", "success", 200, "range leased to worker")
 			default:
-				savedRange.Release()
-				_ = s.storage.SaveJob(ctx, &draft)
+				claimed.Release()
+				_ = s.storage.SaveRange(ctx, &claimed)
 				jobs[c.idx] = draft
 			}
 			break
@@ -413,6 +549,42 @@ func (s *JobService) assignAvailableRanges(ctx context.Context) {
 // ReceiveWorkerHeartbeat validates that the worker is still registered
 func (s *JobService) ReceiveWorkerHeartbeat(ctx context.Context, workerID int) error {
 	return s.storage.RenewLeases(ctx, workerID, s.leaseTime)
+}
+
+// AdvanceRange stores the worker checkpoint so a failed range resumes from it
+func (s *JobService) AdvanceRange(ctx context.Context, workerID, rangeID, nextID int) error {
+	r, err := s.storage.GetRangeByID(ctx, rangeID)
+	if err != nil {
+		if utility.StatusFromError(err) == 404 {
+			return domain.ErrRangeReleased
+		}
+		return err
+	}
+	if r.LeasedBy != workerID {
+		return domain.ErrRangeReleased
+	}
+	if r.Status == domain.JobStatusCompleted {
+		return domain.ErrRangeReleased
+	}
+	if nextID > r.RangeEnd+1 {
+		return utility.NewValidationError("checkpoint is outside the leased range")
+	}
+	stale := nextID <= r.NextID
+	if !stale {
+		r.NextID = nextID
+		r.UpdatedAt = time.Now()
+		if err := s.storage.SaveRange(ctx, &r); err != nil {
+			return err
+		}
+	}
+	job, err := s.storage.GetJobByID(ctx, r.JobID)
+	if err != nil {
+		return err
+	}
+	if job.Status != domain.JobStatusRunning || job.Paused {
+		return domain.ErrRangeReleased
+	}
+	return nil
 }
 
 // Lease blocks until a range is assigned to the worker or the context ends
@@ -445,6 +617,238 @@ func (s *JobService) Lease(ctx context.Context, workerID int) (domain.Range, err
 	}
 }
 
+// WorkLimits carries job-level HTTP limits to the agent
+type WorkLimits struct {
+	RequestTimeout           int `json:"request_timeout_seconds,omitempty"`
+	MaxTries                 int `json:"max_tries,omitempty"`
+	GlobalRateLimitRPS       int `json:"global_rate_limit_rps,omitempty"`
+	StopOnConsecutiveMissing int `json:"stop_on_consecutive_missing,omitempty"`
+}
+
+// WorkAssignment is a single unit of work handed to a worker
+type WorkAssignment struct {
+	Kind   string          `json:"kind"`
+	Range  *domain.Range   `json:"range,omitempty"`
+	JobID  int             `json:"job_id,omitempty"`
+	Item   *domain.JobItem `json:"item,omitempty"`
+	Video  *domain.Video   `json:"video,omitempty"`
+	Limits *WorkLimits     `json:"limits,omitempty"`
+}
+
+// jobLimits extracts limits that the agent has to apply for a job
+func jobLimits(config domain.JobConfig) *WorkLimits {
+	if config.RequestTimeout <= 0 && config.MaxTries <= 0 &&
+		config.GlobalRateLimitRPS <= 0 && config.StopOnConsecutiveMissing <= 0 {
+		return nil
+	}
+	return &WorkLimits{
+		RequestTimeout:           config.RequestTimeout,
+		MaxTries:                 config.MaxTries,
+		GlobalRateLimitRPS:       config.GlobalRateLimitRPS,
+		StopOnConsecutiveMissing: config.StopOnConsecutiveMissing,
+	}
+}
+
+// NextWork returns a download item when one is queued, otherwise waits for a parse range
+func (s *JobService) NextWork(ctx context.Context, workerID int) (WorkAssignment, error) {
+	if work, ok, err := s.takeDownloadWork(ctx, workerID); err != nil || ok {
+		return work, err
+	}
+
+	r, err := s.Lease(ctx, workerID)
+	if err != nil {
+		return WorkAssignment{}, err
+	}
+	assignment := WorkAssignment{Kind: "range", Range: &r, JobID: r.JobID}
+	if job, err := s.storage.GetJobByID(ctx, r.JobID); err == nil {
+		assignment.Limits = jobLimits(job.Config)
+	}
+	return assignment, nil
+}
+
+// takeDownloadWork claims one pending download item for the worker
+func (s *JobService) takeDownloadWork(ctx context.Context, workerID int) (WorkAssignment, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	jobs, err := s.storage.GetJobs(ctx)
+	if err != nil {
+		return WorkAssignment{}, false, err
+	}
+	sort.SliceStable(jobs, func(i, j int) bool {
+		if jobs[i].Config.Priority != jobs[j].Config.Priority {
+			return jobs[i].Config.Priority < jobs[j].Config.Priority
+		}
+		return jobs[i].ID < jobs[j].ID
+	})
+
+	for i := range jobs {
+		job := jobs[i]
+		if !job.IsDownload() || job.Status != domain.JobStatusRunning || job.Paused {
+			continue
+		}
+		if len(job.Workers) > 0 && !slices.Contains(job.Workers, workerID) {
+			continue
+		}
+
+		for idx := range job.Config.Items {
+			item := &job.Config.Items[idx]
+			if item.Status == "done" || item.Status == "error" {
+				continue
+			}
+			if item.ServerID != 0 && item.ServerID != workerID {
+				continue
+			}
+
+			video, err := s.storage.GetVideoByID(ctx, item.VideoID)
+			if err != nil {
+				continue
+			}
+
+			item.Status = "downloading"
+			item.ServerID = workerID
+			if err := s.storage.SaveJob(ctx, &job); err != nil {
+				continue
+			}
+
+			itemCopy := *item
+			return WorkAssignment{
+				Kind:   "download",
+				JobID:  job.ID,
+				Item:   &itemCopy,
+				Video:  &video,
+				Limits: jobLimits(job.Config),
+			}, true, nil
+		}
+	}
+
+	return WorkAssignment{}, false, nil
+}
+
+// RecordFound increments the number of videos discovered by a parse job
+func (s *JobService) RecordFound(ctx context.Context, jobID int) error {
+	job, err := s.storage.GetJobByID(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	job.Found++
+	if err := s.storage.SaveJob(ctx, &job); err != nil {
+		return err
+	}
+	s.publish("job.update", job)
+	return nil
+}
+
+// findDownloadJobForVideo locates the download job that currently owns a video item
+// Videos keep the identifier of the parse job that discovered them, so the owning
+// download job has to be found by scanning its item list
+func (s *JobService) findDownloadJobForVideo(ctx context.Context, videoID int) (domain.Job, bool, error) {
+	jobs, err := s.storage.GetJobs(ctx)
+	if err != nil {
+		return domain.Job{}, false, err
+	}
+
+	sort.SliceStable(jobs, func(i, j int) bool { return jobs[i].ID > jobs[j].ID })
+	for _, job := range jobs {
+		if !job.IsDownload() {
+			continue
+		}
+		for _, item := range job.Config.Items {
+			if item.VideoID == videoID && item.Status != "done" && item.Status != "error" {
+				return job, true, nil
+			}
+		}
+	}
+	return domain.Job{}, false, nil
+}
+
+// downloadJobFinished reports whether every download item reached a terminal state
+func downloadJobFinished(job domain.Job) bool {
+	if len(job.Config.Items) == 0 {
+		return false
+	}
+	for _, item := range job.Config.Items {
+		if item.Status != "done" && item.Status != "error" {
+			return false
+		}
+	}
+	return true
+}
+
+// CompleteDownloadItem marks a download item as finished and completes the job if all items are done
+func (s *JobService) CompleteDownloadItem(ctx context.Context, workerID, videoID, size int) error {
+	job, found, err := s.findDownloadJobForVideo(ctx, videoID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+
+	for idx := range job.Config.Items {
+		item := &job.Config.Items[idx]
+		if item.VideoID != videoID {
+			continue
+		}
+		item.Status = "done"
+		item.Bytes = size
+		item.ServerID = workerID
+	}
+
+	if downloadJobFinished(job) {
+		job.Status = domain.JobStatusCompleted
+		job.Paused = true
+		job.FinishedAt = time.Now()
+	}
+
+	if err := s.storage.SaveJob(ctx, &job); err != nil {
+		return err
+	}
+	s.publish("job.update", job)
+	return nil
+}
+
+// FailDownloadItem marks a download item as failed
+func (s *JobService) FailDownloadItem(ctx context.Context, workerID, videoID int, message string) error {
+	job, found, err := s.findDownloadJobForVideo(ctx, videoID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+
+	for idx := range job.Config.Items {
+		item := &job.Config.Items[idx]
+		if item.VideoID != videoID {
+			continue
+		}
+		item.Status = "error"
+		item.ServerID = workerID
+	}
+	if downloadJobFinished(job) {
+		job.Status = domain.JobStatusCompleted
+		job.Paused = true
+		job.FinishedAt = time.Now()
+	}
+	if err := s.storage.SaveJob(ctx, &job); err != nil {
+		return err
+	}
+	s.publish("job.update", job)
+
+	return s.storage.AddEvent(ctx, domain.Event{
+		Time:       time.Now(),
+		Level:      domain.EventLevelWarning,
+		Component:  "worker",
+		JobID:      job.ID,
+		WorkerID:   workerID,
+		ResourceID: videoID,
+		Operation:  "download",
+		Result:     "failed",
+		Message:    message,
+	})
+}
+
 // WorkerCompleted marks a range as fully processed by its worker
 func (s *JobService) WorkerCompleted(ctx context.Context, workerID, rangeID int) error {
 	r, err := s.storage.GetRangeByID(ctx, rangeID)
@@ -460,9 +864,42 @@ func (s *JobService) WorkerCompleted(ctx context.Context, workerID, rangeID int)
 	if err := s.storage.SaveRange(ctx, &r); err != nil {
 		return err
 	}
+	_ = s.recordEvent(ctx, r.JobID, workerID, rangeID, "complete", "success", 200, "range completed")
 
+	s.completeJobIfDone(ctx, r.JobID)
 	s.signal()
 	return nil
+}
+
+// completeJobIfDone marks a finite job as completed once every identifier is covered
+func (s *JobService) completeJobIfDone(ctx context.Context, jobID int) {
+	job, err := s.storage.GetJobByID(ctx, jobID)
+	if err != nil || job.IsDownload() || job.Config.Range.To <= 0 {
+		return
+	}
+	if job.Status == domain.JobStatusCompleted {
+		return
+	}
+
+	frontier := job.Config.Range.From - 1
+	for _, r := range job.Ranges {
+		if r.RangeEnd > frontier {
+			frontier = r.RangeEnd
+		}
+		if r.Status != domain.JobStatusCompleted && !r.Exhausted() {
+			return
+		}
+	}
+	if frontier < job.Config.Range.To {
+		return
+	}
+
+	job.Status = domain.JobStatusCompleted
+	job.Paused = true
+	job.FinishedAt = time.Now()
+	if err := s.storage.SaveJob(ctx, &job); err == nil {
+		s.publish("job.update", job)
+	}
 }
 
 // FailedLink records a warning event about a link the worker failed to process

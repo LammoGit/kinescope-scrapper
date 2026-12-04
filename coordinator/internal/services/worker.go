@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"log/slog"
+	"strings"
 )
 
 // Errors
@@ -52,6 +53,54 @@ func (s *WorkerService) CreateWorker(ctx context.Context, config domain.WorkerCo
 	slog.Info("Worker registered", "workerID", worker.ID, "name", worker.Config.Name)
 	s.publish(worker)
 	return worker, nil
+}
+
+// TouchWorker marks a worker as online after a successful heartbeat
+func (s *WorkerService) TouchWorker(ctx context.Context, id int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	worker, err := s.storage.GetWorkerByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if worker.Status != domain.WorkerStatusOff {
+		return nil
+	}
+
+	if err := s.storage.UpdateWorkerStatus(ctx, id, domain.WorkerStatusIdle); err != nil {
+		return err
+	}
+	worker.Status = domain.WorkerStatusIdle
+	slog.Info("Worker is online", "workerID", id)
+	s.publish(worker)
+	return nil
+}
+
+// SetWorkerVersion stores the agent version reported in a heartbeat
+func (s *WorkerService) SetWorkerVersion(ctx context.Context, id int, version string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return nil
+	}
+	worker, err := s.storage.GetWorkerByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if worker.Version == version {
+		return nil
+	}
+	worker.Version = version
+	if err := s.storage.SaveWorker(ctx, &worker); err != nil {
+		return err
+	}
+	slog.Info("Worker version updated", "workerID", id, "version", version)
+	s.publish(worker)
+	return nil
 }
 
 // GetWorkerSignatureKeyByID returns the ed25519 key used to verify a worker's request signatures
@@ -104,6 +153,26 @@ func (s *WorkerService) ReplaceWorkerByID(ctx context.Context, worker domain.Wor
 	s.publish(worker)
 
 	return nil
+}
+
+// SetWorkerStatus updates the status of a worker and publishes the change
+func (s *WorkerService) SetWorkerStatus(ctx context.Context, id int, status string) (domain.Worker, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Worker{}, err
+	}
+
+	worker, err := s.storage.GetWorkerByID(ctx, id)
+	if err != nil {
+		return worker, err
+	}
+	if err := s.storage.UpdateWorkerStatus(ctx, id, status); err != nil {
+		return worker, err
+	}
+	worker.Status = status
+
+	slog.Info("Worker status changed", "workerID", id, "status", status)
+	s.publish(worker)
+	return worker, nil
 }
 
 // DeleteWorkerByID removes a worker

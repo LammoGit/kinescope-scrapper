@@ -42,6 +42,22 @@ func (vr *VideoRepository) AddVideo(ctx context.Context, video *domain.Video) er
 	return nil
 }
 
+// UpdateVideo replaces an existing video
+func (vr *VideoRepository) UpdateVideo(ctx context.Context, video *domain.Video) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	vr.mu.Lock()
+	defer vr.mu.Unlock()
+
+	if _, ok := vr.videos[video.ID]; !ok {
+		return ErrVideoNotFoundByID
+	}
+	vr.videos[video.ID] = video.Clone()
+	return nil
+}
+
 // GetVideos returns stored videos
 func (vr *VideoRepository) GetVideos(ctx context.Context, limit, offset int) ([]domain.Video, error) {
 	if err := ctx.Err(); err != nil {
@@ -109,6 +125,37 @@ func (vr *VideoRepository) GetVideosByJobID(ctx context.Context, jobID int) ([]d
 		}
 	}
 	return res, nil
+}
+
+// DeleteVideoByID removes a video by its identifier
+func (vr *VideoRepository) DeleteVideoByID(ctx context.Context, id int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	vr.mu.Lock()
+	defer vr.mu.Unlock()
+
+	if _, ok := vr.videos[id]; !ok {
+		return ErrVideoNotFoundByID
+	}
+	delete(vr.videos, id)
+	return nil
+}
+
+// DeleteVideosByIDs removes every video with one of the given identifiers
+func (vr *VideoRepository) DeleteVideosByIDs(ctx context.Context, ids []int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	vr.mu.Lock()
+	defer vr.mu.Unlock()
+
+	for _, id := range ids {
+		delete(vr.videos, id)
+	}
+	return nil
 }
 
 // GetVideosByQuery returns videos by user query with given limit and offset

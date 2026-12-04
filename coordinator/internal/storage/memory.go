@@ -16,6 +16,7 @@ type Memory struct {
 	*EventRepository
 	*UserRepository
 	*TelemetryRepository
+	*SavedViewRepository
 }
 
 // NewStorage creates a fully initialized in-memory storage
@@ -27,6 +28,7 @@ func NewStorage() (Storage, error) {
 		EventRepository:     NewEventRepository(),
 		UserRepository:      NewUserRepository(),
 		TelemetryRepository: NewTelemetryRepository(),
+		SavedViewRepository: NewSavedViewRepository(),
 	}, nil
 }
 

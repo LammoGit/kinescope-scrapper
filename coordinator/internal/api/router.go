@@ -14,4 +14,7 @@ func LoadRouter(router gin.IRouter, app *app.App) {
 	LoadStreamRouter(router.Group("/stream"), app)
 	LoadUsersRouter(router.Group("/users"), app)
 	LoadServiceRouter(router.Group("/service"), app)
+	LoadEventsRouter(router.Group("/events"), app)
+	LoadMetricsRouter(router.Group("/metrics"), app)
+	LoadViewsRouter(router.Group("/views"), app)
 }

@@ -34,6 +34,7 @@ type App struct {
 	Event        *services.EventService
 	Video        *services.VideoService
 	Telemetry    *services.TelemetryService
+	View         *services.ViewService
 	ctx          context.Context
 }
 
@@ -162,6 +163,15 @@ func New(ctx context.Context, hub *sse.Hub, storage st.Storage) (*App, error) {
 			return app, err
 		}
 		app.Telemetry = telemetryService
+	}
+
+	// Initialize saved view service
+	{
+		viewService, err := services.NewViewService(ctx, hub, storage)
+		if err != nil {
+			return app, err
+		}
+		app.View = viewService
 	}
 
 	// Initialize administrator

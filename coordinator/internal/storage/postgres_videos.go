@@ -31,20 +31,54 @@ func (p *Postgres) AddVideo(ctx context.Context, video *domain.Video) error {
 		return err
 	}
 
-	_, err := p.db.ExecContext(ctx, `
+	err := p.db.QueryRowContext(ctx, `
 		INSERT INTO videos (
 			job_id, title, source_url, download_url, found_at, downloaded_at,
 			file_size, mime_type, status, bucket_name, object_key, checksum,
 			server_name, local_path
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		RETURNING id`,
 		video.JobID, video.Metadata.Title, video.Metadata.SourceURL,
 		video.Metadata.DownloadURL, video.Metadata.FoundAt, video.Metadata.DownloadedAt,
 		video.Metadata.FileSize, video.Metadata.MimeType, video.Metadata.Status,
 		video.StorageMetadata.BucketName, video.StorageMetadata.ObjectKey,
 		video.StorageMetadata.Checksum, video.StorageMetadata.ServerName,
 		video.StorageMetadata.LocalPath,
-	)
+	).Scan(&video.ID)
 	return err
+}
+
+// UpdateVideo replaces an existing video
+func (p *Postgres) UpdateVideo(ctx context.Context, video *domain.Video) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	result, err := p.db.ExecContext(ctx, `
+		UPDATE videos SET
+			job_id = $2, title = $3, source_url = $4, download_url = $5,
+			found_at = $6, downloaded_at = $7, file_size = $8, mime_type = $9,
+			status = $10, bucket_name = $11, object_key = $12, checksum = $13,
+			server_name = $14, local_path = $15
+		WHERE id = $1`,
+		video.ID, video.JobID, video.Metadata.Title, video.Metadata.SourceURL,
+		video.Metadata.DownloadURL, video.Metadata.FoundAt, video.Metadata.DownloadedAt,
+		video.Metadata.FileSize, video.Metadata.MimeType, video.Metadata.Status,
+		video.StorageMetadata.BucketName, video.StorageMetadata.ObjectKey,
+		video.StorageMetadata.Checksum, video.StorageMetadata.ServerName,
+		video.StorageMetadata.LocalPath,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrVideoNotFoundByID
+	}
+	return nil
 }
 
 func (p *Postgres) GetVideos(ctx context.Context, limit, offset int) ([]domain.Video, error) {
@@ -79,6 +113,42 @@ func (p *Postgres) GetVideosByJobID(ctx context.Context, jobID int) ([]domain.Vi
 		`SELECT `+videoColumns+` FROM videos WHERE job_id = $1 ORDER BY id`,
 		jobID,
 	)
+}
+
+func (p *Postgres) DeleteVideoByID(ctx context.Context, id int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	result, err := p.db.ExecContext(ctx, `DELETE FROM videos WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrVideoNotFoundByID
+	}
+	return nil
+}
+
+func (p *Postgres) DeleteVideosByIDs(ctx context.Context, ids []int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	values := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, int64(id))
+	}
+
+	_, err := p.db.ExecContext(ctx, `DELETE FROM videos WHERE id = ANY($1::bigint[])`, values)
+	return err
 }
 
 func (p *Postgres) GetVideosByQuery(ctx context.Context, query string, limit, offset int) ([]domain.Video, error) {

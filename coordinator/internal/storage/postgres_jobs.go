@@ -14,8 +14,10 @@ import (
 
 const jobColumns = `
 	id, name, range_from, range_to, request_timeout, max_tries,
-	global_rate_limit_rps, stop_on_consecutive_missing, status, paused,
-	expiration, workers, servers`
+	global_rate_limit_rps, stop_on_consecutive_missing, time_limit_seconds,
+	max_identifiers, status, paused,
+	expiration, workers, servers, type, strategy, priority, block_size, items, found,
+	created_at, started_at, finished_at`
 
 const rangeColumns = `
 	id, job_id, range_start, range_end, next_id, status, leased_by,
@@ -37,16 +39,28 @@ func scanJob(s rowScanner) (domain.Job, error) {
 		job        domain.Job
 		workersRaw []byte
 		serversRaw []byte
+		itemsRaw   []byte
+		startedAt  sql.NullTime
+		finishedAt sql.NullTime
 	)
 
 	err := s.Scan(
 		&job.ID, &job.Config.Name, &job.Config.Range.From, &job.Config.Range.To,
 		&job.Config.RequestTimeout, &job.Config.MaxTries, &job.Config.GlobalRateLimitRPS,
-		&job.Config.StopOnConsecutiveMissing, &job.Status, &job.Paused, &job.Expiration,
-		&workersRaw, &serversRaw,
+		&job.Config.StopOnConsecutiveMissing, &job.Config.TimeLimitSeconds, &job.Config.MaxIdentifiers,
+		&job.Status, &job.Paused, &job.Expiration,
+		&workersRaw, &serversRaw, &job.Config.Type, &job.Config.Strategy,
+		&job.Config.Priority, &job.Config.BlockSize, &itemsRaw, &job.Found, &job.CreatedAt,
+		&startedAt, &finishedAt,
 	)
 	if err != nil {
 		return domain.Job{}, err
+	}
+	if startedAt.Valid {
+		job.StartedAt = startedAt.Time
+	}
+	if finishedAt.Valid {
+		job.FinishedAt = finishedAt.Time
 	}
 
 	job.Workers = []int{}
@@ -59,6 +73,12 @@ func scanJob(s rowScanner) (domain.Job, error) {
 	if len(serversRaw) > 0 {
 		if err := json.Unmarshal(serversRaw, &job.Config.Servers); err != nil {
 			return domain.Job{}, fmt.Errorf("decode job servers: %w", err)
+		}
+	}
+	job.Config.Items = []domain.JobItem{}
+	if len(itemsRaw) > 0 {
+		if err := json.Unmarshal(itemsRaw, &job.Config.Items); err != nil {
+			return domain.Job{}, fmt.Errorf("decode job items: %w", err)
 		}
 	}
 
@@ -103,8 +123,10 @@ func (p *Postgres) checkRangeConflict(ctx context.Context, jobID int, from, to i
 		SELECT EXISTS (
 			SELECT 1 FROM jobs
 			WHERE id <> $1
-			  AND ((range_from <= $2 AND $2 <= range_to)
-			       OR (range_from <= $3 AND $3 <= range_to))
+			  AND type <> 'download'
+			  AND status NOT IN ('completed', 'stopped', 'failed')
+			  AND range_from <= CASE WHEN $3 = 0 THEN 9223372036854775807 ELSE $3 END
+			  AND $2 <= CASE WHEN range_to = 0 THEN 9223372036854775807 ELSE range_to END
 		)
 	`, jobID, from, to).Scan(&conflict)
 	if err != nil {
@@ -122,8 +144,10 @@ func (p *Postgres) SaveJob(ctx context.Context, job *domain.Job) error {
 		return err
 	}
 
-	if err := p.checkRangeConflict(ctx, job.ID, int64(job.Config.Range.From), int64(job.Config.Range.To)); err != nil {
-		return err
+	if !job.IsDownload() {
+		if err := p.checkRangeConflict(ctx, job.ID, int64(job.Config.Range.From), int64(job.Config.Range.To)); err != nil {
+			return err
+		}
 	}
 
 	workers, err := jsonBytes(job.Workers)
@@ -134,21 +158,33 @@ func (p *Postgres) SaveJob(ctx context.Context, job *domain.Job) error {
 	if err != nil {
 		return err
 	}
+	items, err := jsonBytes(job.Config.Items)
+	if err != nil {
+		return err
+	}
+	if job.Config.Type == "" {
+		job.Config.Type = domain.JobTypeParse
+	}
 
 	if job.ID == 0 {
 		var id int
 		err := p.db.QueryRowContext(ctx, `
 			INSERT INTO jobs (
 				name, range_from, range_to, request_timeout, max_tries,
-				global_rate_limit_rps, stop_on_consecutive_missing, status,
-				paused, expiration, workers, servers
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-			RETURNING id`,
+				global_rate_limit_rps, stop_on_consecutive_missing, time_limit_seconds,
+				max_identifiers, status, paused,
+				expiration, workers, servers, type, strategy, priority,
+				block_size, items, found, started_at, finished_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+			RETURNING id, created_at`,
 			job.Config.Name, job.Config.Range.From, job.Config.Range.To,
 			job.Config.RequestTimeout, job.Config.MaxTries, job.Config.GlobalRateLimitRPS,
-			job.Config.StopOnConsecutiveMissing, job.Status, job.Paused,
-			nullableTime(job.Expiration), workers, servers,
-		).Scan(&id)
+			job.Config.StopOnConsecutiveMissing, job.Config.TimeLimitSeconds, job.Config.MaxIdentifiers,
+			job.Status, job.Paused,
+			job.Expiration, workers, servers, job.Config.Type,
+			job.Config.Strategy, job.Config.Priority, job.Config.BlockSize, items, job.Found,
+			nullableTime(job.StartedAt), nullableTime(job.FinishedAt),
+		).Scan(&id, &job.CreatedAt)
 		if err != nil {
 			return err
 		}
@@ -166,13 +202,19 @@ func (p *Postgres) SaveJob(ctx context.Context, job *domain.Job) error {
 		UPDATE jobs SET
 			name = $2, range_from = $3, range_to = $4, request_timeout = $5,
 			max_tries = $6, global_rate_limit_rps = $7,
-			stop_on_consecutive_missing = $8, status = $9, paused = $10,
-			expiration = $11, workers = $12, servers = $13, updated_at = now()
+			stop_on_consecutive_missing = $8, time_limit_seconds = $9,
+			max_identifiers = $10, status = $11, paused = $12,
+			expiration = $13, workers = $14, servers = $15, type = $16,
+			strategy = $17, priority = $18, block_size = $19, items = $20, found = $21,
+			started_at = $22, finished_at = $23, updated_at = now()
 		WHERE id = $1`,
 		job.ID, job.Config.Name, job.Config.Range.From, job.Config.Range.To,
 		job.Config.RequestTimeout, job.Config.MaxTries, job.Config.GlobalRateLimitRPS,
-		job.Config.StopOnConsecutiveMissing, job.Status, job.Paused,
-		nullableTime(job.Expiration), workers, servers,
+		job.Config.StopOnConsecutiveMissing, job.Config.TimeLimitSeconds, job.Config.MaxIdentifiers,
+		job.Status, job.Paused,
+		job.Expiration, workers, servers, job.Config.Type,
+		job.Config.Strategy, job.Config.Priority, job.Config.BlockSize, items, job.Found,
+		nullableTime(job.StartedAt), nullableTime(job.FinishedAt),
 	)
 	if err != nil {
 		return err
@@ -313,7 +355,6 @@ func (p *Postgres) SaveRange(ctx context.Context, rangeBlock *domain.Range) erro
 			rangeBlock.Status = domain.JobStatusCreated
 		}
 		rangeBlock.UpdatedAt = now
-		rangeBlock.LeasedBy = 0
 
 		var id int
 		err := p.db.QueryRowContext(ctx, `

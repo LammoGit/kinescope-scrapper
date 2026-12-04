@@ -18,6 +18,7 @@ type Metrics struct {
 	RangeID              int     `json:"range_id" form:"range_id" binding:"required,min=0"`                             // ID of the range metrics belong to
 	JobID                int     `json:"job_id" form:"job_id" binding:"required,min=0"`                                 // ID of the job metrics belong to
 	WorkerID             int     `json:"worker_id" form:"worker_id" binding:"required,min=0"`                           // ID of the worker metrics belong to
+	NextID               int     `json:"next_id,omitempty" form:"next_id" binding:"omitempty,min=0"`                    // Checkpoint of the next identifier to process
 	CPULoad              float64 `json:"cpu_load" form:"cpu_load" binding:"required,min=0,max=1"`                       // CPU load of the worker in percent
 	MemoryLoad           float64 `json:"memory_load" form:"memory_load" binding:"required,min=0,max=1"`                 // RAM & SWAP load of the worker in percent
 	DiskLoad             float64 `json:"disk_load" form:"disk_load" binding:"required,min=0,max=1"`                     // Disk load of the worker in percent

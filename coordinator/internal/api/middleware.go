@@ -124,7 +124,28 @@ func signatureAuthMiddleware(app *app.App) gin.HandlerFunc {
 			return
 		}
 
-		msg, err := httpsign.NewMessage(httpsign.NewMessageConfig().WithRequest(c.Request))
+		scheme := c.GetHeader("X-Forwarded-Proto")
+		if scheme == "" {
+			scheme = "http"
+			if c.Request.TLS != nil {
+				scheme = "https"
+			}
+		}
+		authority := c.GetHeader("X-Forwarded-Host")
+		if authority == "" {
+			authority = c.Request.Host
+		}
+
+		msg, err := httpsign.NewMessage(
+			httpsign.NewMessageConfig().
+				WithMethod(c.Request.Method).
+				WithURL(c.Request.URL).
+				WithHeaders(c.Request.Header).
+				WithTrailers(c.Request.Trailer).
+				WithBody(&c.Request.Body).
+				WithAuthority(authority).
+				WithScheme(scheme),
+		)
 		if err != nil {
 			c.AbortWithError(http.StatusBadRequest, err)
 			return
