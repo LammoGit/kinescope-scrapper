@@ -1,345 +1,339 @@
-## Table of Contents
+# KFARM
+
+<div align="center">
+
+```text
++------------------------------------------------------------------+
+|                              KFARM                               |
+|        find Kinescope videos by ID range, download them,         |
+|                   and watch them in the browser                  |
++------------------------------------------------------------------+
+```
+
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![Python](https://img.shields.io/badge/Python-3-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![License](https://img.shields.io/badge/license-MIT-3DA639?style=flat-square)](LICENSE)
+
+<img src="https://skillicons.dev/icons?i=go,python,postgres,docker,nginx,js&theme=dark" alt="Go, Python, PostgreSQL, Docker, Nginx, JavaScript" />
+
+[GitHub](https://github.com/LammoGit/kinescope-scrapper) | [GitFlic](https://gitflic.ru/project/llamo/kfarm)
+
+</div>
+
+KFARM takes a range of Kinescope numeric identifiers, discovers matching videos, and downloads them through a pool of Linux workers. A Go coordinator tracks jobs, workers, events, and the video library; workers pull signed tasks, download HLS streams with ffmpeg, and upload MP4 files and preview thumbnails to S3-compatible storage. The whole stack runs on Linux with Docker Compose.
+
+## Contents
 
 - [Features](#features)
-- [Tech Stack](#tech-stack)
 - [Architecture](#architecture)
-- [Getting Started](#getting-started)
+- [Quick start on Linux](#quick-start-on-linux)
+- [Connect a worker](#connect-a-worker)
+- [Using the dashboard](#using-the-dashboard)
+- [API and live updates](#api-and-live-updates)
 - [Configuration](#configuration)
-- [Usage](#usage)
-- [Testing](#testing)
-- [Project Structure](#project-structure)
+- [Development and tests](#development-and-tests)
+- [Project structure](#project-structure)
+- [Project health](#project-health)
 - [License](#license)
 
 ## Features
 
-- User management with role-based access (viewer, operator, and administrator).
-- JWT user authentication with refresh tokens.
-- Worker provisioning via SSH (password or ed25519 key).
-- Ansible-based remote deployment of agents from the coordinator frontend.
-- Job scheduling by leasing ranges based on telemetry sent by workers.
-- Real-time updates via SSE.
-- Video storage using S3-compatible storage Garage.
-- Interactive web-based SSH terminal.
-- Video upload via presigned S3 URLs.
-- Worker metrics collection via heartbeat.
-- Password hashing with Argon2id.
-- CSRF protection via Sec-Fetch-Site.
-- Infinite job range support (open-ended ranges with `to = 0`).
-- HTTP Message Signatures (RFC 9421) for worker authentication.
-- Theme selection (dark, light, auto) persisted in localStorage.
-- Worker version reporting and monitoring alerts for offline hosts, stale heartbeats, low disk, high load, errors, stalled and slowing jobs.
-- Searchable event journal with job, worker, block, level, result, text and time filters.
-- Configurable lease block size, request timeout, retries, rate limit, time limit and identifier cap.
-
-## Tech Stack
-
-- **Languages:** Go (coordinator), Python (agent)
-- **HTTP framework:** Gin
-- **Database driver:** pgx/v5
-- **Storage:** S3 (Garage)
-- **Auth:** JWT, HTTP Message Signatures (RFC 9421), Argon2id
-- **Real-time:** SSE, WebSockets (gorilla/websocket)
-- **Infrastructure:** Docker, Nginx, Ansible
+| Area | Details |
+| --- | --- |
+| Range discovery | Runs parse jobs over inclusive Kinescope numeric ranges. `to = 0` or an empty upper bound makes a range open-ended. The coordinator leases bounded blocks, records per-identifier progress and checkpoints in worker heartbeats, and resumes paused or interrupted ranges. |
+| Worker pool | Registers Linux workers from the web UI. The backend connects over SSH, runs Ansible, installs the agent, and starts it with systemd or `nohup`. Agents authenticate with Ed25519 HTTP Message Signatures (RFC 9421), send heartbeats and metrics, and can be restarted or opened in the built-in SSH terminal. |
+| Automatic downloads | Each discovered video gets its own download job. A worker downloads one video per configured thread while range checks continue. For HLS sources the agent downloads the video and separate audio rendition, then muxes them into MP4 with the bundled static ffmpeg. Direct downloads resume from partial files. Pausing or stopping the auto-download group aborts active transfers; while the group is paused, newly discovered videos are queued as paused. |
+| Library and gallery | Videos are deduplicated by source URL. Each completed video keeps a first-frame JPEG preview with an SVG fallback placeholder, and playback streams from S3 through presigned URLs with HTTP range seeking. The library supports search, sorting, filters, and saved views; the gallery has a lightbox with seek, volume, and mute controls. |
+| Live updates and monitoring | One multiplexed SSE connection at `/api/stream/updates` drives the browser UI, with keyed DOM updates that leave unchanged rows and controls in place. The event journal filters by job, worker, block, level, result, text, and time. The dashboard reports worker and job metrics and raises alerts for offline hosts, stale heartbeats, low disk, high load, errors, and stalled or slowing jobs. |
+| Security and storage | The coordinator uses JWT access tokens with viewer, operator, and administrator roles, Argon2id password hashes, and cross-origin request protection. PostgreSQL 16 stores state and Garage provides S3-compatible storage with presigned upload and download links. The Nginx gateway terminates TLS and creates a self-signed certificate in `certs/` when none is present. |
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    Client -->|HTTPS| Gateway[Nginx Gateway]
-    Gateway -->|REST / SSE| Coordinator
-    Gateway -->|video| S3[(S3 / Garage)]
-    Coordinator -->|SQL| Postgres[(PostgreSQL)]
-    Coordinator -->|SSH / Ansible| Worker
-    Coordinator -->|presigned URL| Worker
-    Worker -->|upload| S3
-    Worker -->|heartbeat / metrics| Coordinator
+flowchart LR
+    Browser["Browser SPA"] -->|HTTPS 9000| Gateway["Nginx gateway"]
+    Gateway -->|/api, SSE, WebSocket| Coordinator["Go coordinator"]
+    Gateway -->|static assets| Frontend["Frontend bundle"]
+    Gateway -->|/s3| Garage["Garage S3"]
+    Coordinator -->|SQL| Postgres["PostgreSQL 16"]
+    Coordinator -->|presign| Garage
+    Coordinator -->|SSH + Ansible| Worker["Python worker agent"]
+    Worker -->|signed HTTP: work, heartbeat, metrics| Coordinator
+    Worker -->|ffmpeg| CDN["Kinescope CDN"]
+    Worker -->|presigned PUT| Garage
 ```
 
-- **Coordinator** - REST API, manages users, workers, jobs, videos. Distributes identifier ranges to workers via leases. Supports Ansible-driven remote deployment.
-- **Worker** - remote agent, receives ranges, downloads videos, uploads to S3, reports metrics.
-- **S3 / Garage** - video storage with presigned URLs for upload and download.
+- The coordinator in `coordinator/` is a Go/Gin service. It handles authentication, jobs and leases, download queues, worker provisioning through Ansible, event and metrics storage, SSE streams, WebSocket SSH sessions, and S3 presigning. When built with the `postgres` tag, as Compose does, it applies embedded PostgreSQL migrations on startup.
+- The worker agent in `agent/main.py` uses only the Python standard library. `agent/kfarm_crypto.py` provides Ed25519 signatures. The agent has no inbound port: it polls the coordinator for range and download work, renews its lease through heartbeats, writes files under its configured storage path, uploads results to S3, and reports metrics. It runs on Linux with system Python or the rootless private runtime deployed by the coordinator.
+- The frontend in `frontend/` is a vanilla JavaScript single-page app built with Vite. The Compose `frontend` service builds it once, copies the bundle into the shared `static` volume, and exits. The gateway serves those files and proxies `/api/` to the backend and `/s3/` to Garage.
+- PostgreSQL, Garage, worker keys, and the frontend bundle live in named Docker volumes. The backend mounts `agent/` read-only at `/opt/kfarm-agent`, so provisioning always deploys the current agent source without rebuilding the backend image.
 
-## Getting Started
+## Quick start on Linux
 
-### Prerequisites
+The instructions below assume a Linux host with Docker Engine and Docker Compose v2. The coordinator host runs the full stack; worker hosts only need SSH access and a supported Linux account.
 
-- Docker and Docker Compose on the coordinator host
-- Git
-- Ubuntu 22.04 or 24.04 on the coordinator and on every agent host
-- SSH access to agent hosts, either a password or an ed25519 private key
-- Python 3 on agent hosts, Ansible installs it when missing
-- ffmpeg on agent hosts for HLS downloads; the coordinator image builds a minimal static ffmpeg and Ansible copies it during provisioning, falling back to the distro package only when the worker architecture differs
-- A coordinator address reachable from agent hosts, configured through `DOMAIN`
-- S3-compatible storage, Garage is included in the compose stack
+### Requirements
 
-Ansible and sshpass are already installed inside the coordinator backend image, the host does not need them.
+- A Linux host with Docker Engine and the `docker compose` plugin for the coordinator stack. Ubuntu 22.04 and 24.04 are the recommended coordinator and worker distributions.
+- Git and network access during the first build. The coordinator image compiles static ffmpeg 9.1 from source and downloads Go modules.
+- TCP port `9000` reachable from operator browsers and from every worker host. Compose also publishes backend port `8080` and PostgreSQL port `5432` on the host; block those ports with a firewall on public servers when you do not need direct access.
+- Worker hosts reachable over SSH from the backend container, not just from your laptop. Each worker needs a Linux SSH account with root or sudo access, or a non-root Debian/Ubuntu account with `apt-get` and `dpkg-deb` for the rootless installer. Docker is not required on worker hosts.
+- For SSH key authentication as a non-root user, passwordless sudo is required for the system install path. Otherwise provisioning uses rootless mode when the host supports it.
 
-### Installation
+### 1. Clone the repository
 
 ```bash
 git clone https://github.com/LammoGit/kinescope-scrapper.git
 cd kinescope-scrapper
+```
+
+The GitFlic mirror is available at `https://gitflic.ru/project/llamo/kfarm` and can also be cloned with `git clone https://gitflic.ru/project/llamo/kfarm.git` or `git clone git@gitflic.ru:llamo/kfarm.git`.
+
+### 2. Configure environment variables
+
+```bash
 cp .env.example .env
-# Set DOMAIN to the address agents can reach, for example 203.0.113.10
+```
+
+Edit `.env` before first start. Set `DOMAIN` to the IP address or DNS name that browsers and workers use to reach the gateway, for example `203.0.113.10`. Replace the sample `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `S3_RPC_SECRET` values. The file is ignored by Git.
+
+Generate fresh hex secrets with `openssl rand -hex 32` for `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `S3_RPC_SECRET`, and choose strong values for `ADMIN_PASSWORD` and `POSTGRES_PASSWORD`.
+
+`DOMAIN=localhost` is useful for a local test on one machine, but remote workers cannot resolve your `localhost`. Use a LAN or public address reachable from the workers and make sure the generated certificate covers it. If worker containers share the Compose network while you open the UI at `localhost`, keep `DOMAIN=localhost` and set `KFARM_AGENT_COORDINATOR_URL=https://gateway` so agents use the internal gateway name.
+
+### 3. Build and start the stack
+
+```bash
 docker compose up -d --build
 ```
 
-The gateway creates a self-signed certificate in `./certs` on first start with
-`DOMAIN`, `COORDINATOR_PUBLIC_URL`, `S3_SERVER_URL`, `localhost` and `gateway`
-in its SAN list. Replace `certs/cert.crt` and `certs/cert.key` with a trusted
-certificate for production. Agents copy `certs/cert.crt` and verify the
-coordinator and presigned S3 TLS connections against it.
-
-The Nginx gateway serves HTTPS on port `9000`. The frontend service builds the SPA, copies the files into the shared static volume and exits, the gateway serves them. By default the compose file derives `COORDINATOR_PUBLIC_URL` and `S3_SERVER_URL` from `DOMAIN`, so the same address is used by the browser, the worker agents and presigned S3 links. Set the two variables only when the browser and the agents must use different addresses, for example when testing through an internal Docker name.
-
-If `DOMAIN=localhost`, the browser and coordinator host work, but agents on other machines cannot reach the coordinator or the presigned S3 links. Set `DOMAIN` to a LAN or public address reachable from every agent.
-
-When workers run as containers on the Compose network while the browser uses
-`localhost`, keep `DOMAIN=localhost` and set
-`KFARM_AGENT_COORDINATOR_URL=https://gateway`. The provisioning playbook writes
-this value to `/opt/kfarm/agent.env`, so a restarted agent keeps using the
-correct coordinator address.
-
-### Ubuntu VM Setup for Remote Agent Testing
-
-Provision 3 Ubuntu 22.04+ VMs, or any SSH-enabled Linux hosts, and note their addresses. Each host only needs:
+The first build compiles the Go coordinator and the static ffmpeg binary, so it can take several minutes. After startup, the `frontend` service exits with status `0` once it has copied the SPA build into the `static` volume; that is expected. The `db`, `s3`, `backend`, and `gateway` services stay running.
 
 ```bash
-# Python 3 is installed by Ansible when missing; the coordinator copies its bundled static ffmpeg
-sudo apt-get update
-sudo apt-get install -y python3 ca-certificates
-# Verify SSH access from the coordinator host
-ssh admin@<vm-ip> "echo SSH OK"
+docker compose ps -a
+docker compose logs -f backend gateway
 ```
 
-### Coordinator Deployment
+### 4. TLS certificate and first login
 
-After `docker compose up -d --build`:
+The gateway serves HTTPS on port `9000`. On first start, `nginx/entrypoint-cert.sh` creates a self-signed certificate at `certs/cert.crt` and `certs/cert.key` with `DOMAIN`, the hosts from `COORDINATOR_PUBLIC_URL` and `S3_SERVER_URL` when set, `localhost`, `127.0.0.1`, and `gateway` in the subject alternative names. `KFARM_CERT_SANS` replaces that list when you need custom SANs. Open `https://<DOMAIN>:9000` and accept the browser warning, or replace the pair with a trusted certificate before putting the stack into service. Certificate files in `certs/` are ignored by Git.
 
-1. Access the web UI at `https://<DOMAIN>:9000`
-2. Log in with the bootstrap administrator from `.env`
-3. Open `Servers` and press `Add server`
-4. Enter the agent host address, SSH port, login, either a password or a private key, threads, storage path and minimum free space
-5. The coordinator runs Ansible, installs the agent under `/opt/kfarm` (or under `~/.local/kfarm` with a private Python runtime and the bundled static ffmpeg when the SSH user has no root or sudo), creates its storage directory and starts it under the SSH login user. When the SSH user cannot write the requested storage path, the rootless install relocates it under the user's home directory and stores the effective path on the worker. The first rootless install of an OS/architecture pair caches its Python runtime in the coordinator `/keys` volume, and later rootless workers receive that archive and the static ffmpeg over SSH instead of downloading ffmpeg packages again
-6. The worker appears online after its first signed heartbeat
+The backend mounts `certs/` and copies `certs/cert.crt` to each worker as its CA bundle during provisioning. Finalize the certificate before registering workers; workers provisioned earlier keep the old CA file until it is replaced on the host or the worker is registered again.
 
-When 3 VMs are not available, three SSH-enabled containers on the same Docker network can be used to exercise the same Ansible path. They must provide `sshd` and `python3` (or `apt-get` for the rootless Python runtime); `ffmpeg` is optional because the coordinator copies its bundled binary.
+Sign in with the `ADMIN_EMAIL` and `ADMIN_PASSWORD` values from `.env`. The bootstrap administrator is created on first start if the account is not already present.
+
+### 5. Add a worker
+
+Follow [Connect a worker](#connect-a-worker) to register the first Linux worker from the web UI. No repository checkout or Docker installation is needed on the worker host.
+
+### Stop, update, and reset
+
+```bash
+docker compose down            # stop the stack; named volumes stay
+docker compose up -d --build   # rebuild and start after code or config changes
+docker compose logs -f backend # follow backend logs
+```
+
+`docker compose down -v` deletes the named volumes `postgres_data`, `garage_data`, `keys`, and `static`. Use it only when you intend to remove all database, S3, and worker key data.
+
+## Connect a worker
+
+Provisioning runs inside the backend container. The worker must be reachable from that container over SSH. The coordinator handles installation, configuration, and startup.
+
+### Prepare the worker host
+
+On a fresh Ubuntu 22.04 or 24.04 host, an administrator can install and start SSH. Python 3 and CA certificates are optional because the playbook installs Python 3 when it is missing:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y openssh-server python3 ca-certificates
+```
+
+Verify that the SSH login works with the password or private key you will enter in the UI. The backend container connects to the worker directly, so the worker address must be reachable from inside the Compose network, not only from your workstation.
+
+### Install paths
+
+The coordinator opens an SSH connection and probes the remote account before running Ansible.
+
+- System install: used when the SSH user is `root` or has usable sudo. Ansible installs the agent under `/opt/kfarm` (`agent.py`, `kfarm_crypto.py`, `agent.env`, plus `bin/ffmpeg` and `ca.crt` when provisioning provides them), creates the storage directory, authorizes the coordinator's managed SSH terminal key, and starts `kfarm-agent.service` as the SSH login user when systemd is available. On hosts without systemd it starts the agent with `nohup`. This path supports Debian/Ubuntu (`apt-get`) and Alpine (`apk`).
+- Rootless install: used for a non-root user without usable sudo. The coordinator installs a private Python runtime, the agent, its crypto module, configuration, CA certificate when available, and ffmpeg under `~/.local/kfarm` and starts the agent with `nohup`; no root or systemd is required. If the requested storage path is not writable by the user, it moves the storage directory under the home directory and saves the effective path on the worker. The first rootless install for an OS and architecture caches its runtime in the coordinator `/keys` volume, and later workers reuse that archive. The rootless bootstrap uses `apt-get` and `dpkg-deb`, so on Alpine use an account with sudo or root so the system path is selected.
+- ffmpeg: the coordinator image contains a static ffmpeg 9.1 build. Provisioning copies it to the worker when the worker CPU architecture matches the coordinator image (`x86_64` or the architecture the image was built on). For a different architecture it falls back to the distribution ffmpeg package through `apt-get` or `apk`.
+- On failure, the coordinator removes the worker record and returns the provisioning error. If a restart fails later, the worker is marked offline instead of staying shown as online.
+
+### Register from the web UI
+
+1. Open the Servers page and press Add server.
+2. Enter the worker details:
+   - Host: IP address or hostname reachable from the backend container; `host.docker.internal` resolves to the Docker host from inside `backend`.
+   - SSH port: usually `22`.
+   - SSH user and either the account password or an ED25519 private key in OpenSSH format.
+   - Threads: number of concurrent identifier checks and downloads on the worker. One thread handles one video transfer at a time.
+   - Storage path: directory for partial and completed media, for example `/var/lib/kfarm` for a system install or `/home/<user>/data/videos` for rootless mode.
+   - Minimum free space in GB: the worker stops leasing new identifier blocks below this threshold.
+3. Submit the form and wait for the Ansible run to finish. The coordinator generates an HTTP signing key for the worker and a separate managed SSH key for the web terminal, adding the managed public key to the worker account's `~/.ssh/authorized_keys`.
+4. The worker becomes `idle` after its first signed heartbeat. Use the restart button to restart the installed agent over the managed SSH key, or open the SSH terminal from the same page.
+
+## Using the dashboard
+
+The web interface uses Russian labels. It has six sections: overview, servers, monitoring, tasks, video database, and gallery.
+
+### Create a parse task
+
+1. Press New task and choose Parse range.
+2. Set `From` and `To` to an inclusive range of Kinescope numeric identifiers. Leave `To` empty or set it to `0` for an open-ended range. A range such as `200800100` to `200800120` is handy for a quick check; most clips there are short.
+3. Choose the workers or `all`, then adjust block size (default `1000`, range `1` to `100000`), request timeout, retry count, rate limit, consecutive missing limit, time limit, maximum identifiers, and priority when needed.
+4. Create the task. It starts immediately for current online workers; with strategy `all`, workers registered later also receive work. Pausing, resuming, and stopping a job update its ranges and checkpoints; a stopped job releases active leases and keeps its stored progress.
+
+### Downloads and the video library
+
+Discovered videos are queued automatically. Each video gets a download job, and download workers run alongside range-check workers so media transfers continue while a search is running. The provisioner sets download threads equal to the worker thread count, so each thread transfers one video.
+
+The auto-download group on the Tasks page controls all download jobs together. Pause stops new claims, asks workers to abort active transfers through the heartbeat response, and queues newly discovered videos as paused. Continue resumes paused download jobs. Stop ends active download jobs and cancels in-flight transfers.
+
+Completed videos appear in the video database and gallery. The agent extracts a first-frame JPEG preview with ffmpeg; cards fall back to an SVG placeholder when a preview is unavailable. Playback uses presigned S3 URLs with HTTP range requests, so seeking works without downloading the full file first. Deleting a job keeps its videos as unassigned library entries, and a later job that finds the same source attaches to the existing video instead of downloading it again.
+
+### Monitoring and terminal
+
+The monitoring page shows worker and job metrics, charts, and alerts. The event journal supports filters for job, worker, block, level, result, text, and time. The SSH terminal opens a WebSocket session through the coordinator and authenticates to workers with the managed SSH key, not the password or key entered during registration. The terminal is limited to administrators. Operators and administrators can change jobs, workers, and videos; new self-registered accounts have the viewer role.
+
+## API and live updates
+
+The coordinator exposes its REST API under `/api`. Full request and response definitions are in [`coordinator/openapi.yaml`](coordinator/openapi.yaml), with a rendered copy in [`coordinator/openapi.html`](coordinator/openapi.html).
+
+| Area | Endpoints |
+| --- | --- |
+| Users and auth | `POST /api/users/register`, `POST /api/users/login`, `POST /api/users/refresh`, `GET /api/users`, `PATCH /api/users/:userId/role` |
+| Jobs | `GET` and `POST /api/jobs`, `GET`, `PATCH`, and `DELETE /api/jobs/:jobId`, `POST /api/jobs/:jobId/start`, `pause`, `resume`, and `stop` |
+| Downloads | `POST /api/downloads/action` with `{"action":"pause"}`, `{"action":"resume"}`, or `{"action":"stop"}` |
+| Workers | `POST /api/workers/register`, `GET /api/workers`, `GET`, `PATCH`, and `DELETE /api/workers/:workerId`, `POST /api/workers/:workerId/restart` |
+| Videos | `GET /api/service/search`, `GET /api/service/recommended`, `GET /api/service/video/:videoId`, `GET /api/service/video/:videoId/thumbnail` |
+| Events and metrics | `GET /api/events`, `GET /api/metrics/workers`, `GET /api/metrics/jobs` |
+| Saved views | `GET /api/views`, `POST /api/views`, `DELETE /api/views/:viewId` |
+| Live updates | `GET /api/stream/updates` for browser SSE, `GET /api/stream/workers/commands` for worker streams, `GET /api/ssh/:workerId?token=<access_token>` for the WebSocket terminal |
+
+Worker registration, restart, and management routes require an operator or administrator bearer token. Agent routes under `/api/workers/:workerId/` (heartbeats, leases, checkpoints, video callbacks, and presigned uploads) use Ed25519 HTTP Message Signatures (RFC 9421) instead of bearer tokens. Browser and operator API calls use `Authorization: Bearer <access_token>`; the WebSocket terminal accepts the token in the query string.
+
+### API example
+
+```bash
+BASE="https://localhost:9000"
+
+export TOKEN=$(curl -sk -X POST "$BASE/api/users/login" \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"<ADMIN_EMAIL>","password":"<ADMIN_PASSWORD>"}' \
+  | jq -r .access_token)
+
+curl -sk -X POST "$BASE/api/jobs" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"range-200800100","type":"parse","range":{"from":200800100,"to":200800120},"strategy":"all","block_size":10,"priority":1}'
+```
+
+`POST /api/jobs` creates and starts a job immediately. New user registrations receive the viewer role; an administrator can change roles with `PATCH /api/users/:userId/role`. Worker registration works with either `ssh_password` or `ssh_key` in the JSON payload, matching the fields in the web form.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill in the values.
+Copy `.env.example` to `.env` and edit the values there. Compose also sets internal paths (`KFARM_AGENT_SOURCE`, `KFARM_CA_CERT`, and `KFARM_FFMPEG_SOURCE`) and builds `POSTGRES_DSN` from the database variables; override them only for a custom deployment.
 
-| Variable | Description |
-|----------|-------------|
-| `DOMAIN` | Coordinator address reachable by browsers and agents, for example `203.0.113.10` |
-| `ADMIN_USERNAME` | Bootstrap administrator username |
-| `ADMIN_EMAIL` | Bootstrap administrator email |
-| `ADMIN_PASSWORD` | Bootstrap administrator password |
-| `POSTGRES_USER` | PostgreSQL user |
-| `POSTGRES_PASSWORD` | PostgreSQL password |
-| `POSTGRES_DB` | PostgreSQL database name |
-| `POSTGRES_HOST` | PostgreSQL host (internal Docker hostname) |
-| `COORDINATOR_PUBLIC_URL` | Optional agent-facing coordinator URL, defaults to `https://${DOMAIN}:9000` |
-| `KFARM_AGENT_COORDINATOR_URL` | Optional URL written to every worker's `agent.env`; takes precedence over `COORDINATOR_PUBLIC_URL`. Use it when workers must reach the coordinator through another name, for example `https://gateway` for containers on the Compose network |
-| `KFARM_AGENT_HTTP_PROXY` | Optional HTTP proxy written to every worker's `agent.env`, used by media downloads and metadata requests. Leave empty on hosts with direct internet access |
-| `KFARM_AGENT_NO_PROXY` | Optional comma-separated bypass list for the worker proxy. Defaults to `localhost`, `127.0.0.1`, the coordinator host and the Compose service names |
-| `KFARM_AGENT_S3_URL` | Optional S3 endpoint handed to workers for uploads, defaults to `S3_SERVER_URL`. Use it when workers must upload through a different hostname than browsers use for playback |
-| `S3_SERVER_URL` | Optional S3 endpoint used for presigning, defaults to `https://${DOMAIN}:9000/s3` |
-| `S3_ACCESS_KEY` | S3 access key |
-| `S3_SECRET_KEY` | S3 secret key |
-| `S3_BUCKET` | S3 bucket name for videos |
-| `S3_REGION` | S3 region (e.g., garage) |
-| `S3_RPC_SECRET` | Secret for Garage RPC authentication |
-| `JWT_SECRET` | JWT signing secret |
-| `JWT_ISSUER` | JWT token issuer |
-| `LOG_LEVEL` | log verbosity: debug, info, warn or error, defaults to info |
-| `LOG_FORMAT` | set to json for structured JSON logs, text otherwise |
-| `ARGON2_MEMORY` | Argon2id memory cost in KiB, defaults to 65536 |
-| `ARGON2_ITERATIONS` | Argon2id time cost, defaults to 3 |
-| `ARGON2_THREADS` | Argon2id parallelism, defaults to 2 |
-| `PASSWORD_HASH_LEN` | password hash length in bytes, defaults to 32 |
-| `SALT_SIZE` | password salt size in bytes, defaults to 16 |
+| Variable | Purpose |
+| --- | --- |
+| `DOMAIN` | Coordinator hostname or IP address reachable by browsers and workers. Compose derives `https://${DOMAIN}:9000` for the public URLs. |
+| `ADMIN_USERNAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Bootstrap administrator account created on first start when missing. |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | PostgreSQL credentials and database name. Compose connects the backend to the `db` service. |
+| `POSTGRES_HOST` | Present in `.env.example`; the Compose stack ignores it and uses the `db` service host. Direct runs use `POSTGRES_DSN` instead. |
+| `COORDINATOR_PUBLIC_URL` | Optional coordinator URL written to workers; defaults to `https://${DOMAIN}:9000`. |
+| `KFARM_AGENT_COORDINATOR_URL` | Optional override for the coordinator URL in worker `agent.env`; takes precedence over `COORDINATOR_PUBLIC_URL`. Use it when workers reach the coordinator through another name, for example `https://gateway` on the Compose network. |
+| `KFARM_AGENT_S3_URL` | Optional S3 endpoint handed to workers for uploads; defaults to `S3_SERVER_URL`. |
+| `S3_SERVER_URL` | Optional S3 endpoint used for presigning; defaults to `https://${DOMAIN}:9000/s3`. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_RPC_SECRET` | Garage access keys and RPC secret. Replace the sample values in `.env.example`. |
+| `S3_REGION`, `S3_BUCKET` | S3 region and bucket for video and preview objects. |
+| `JWT_SECRET`, `JWT_ISSUER` | Signing secret and issuer for user JWT access and refresh tokens. |
+| `ARGON2_MEMORY`, `ARGON2_ITERATIONS`, `ARGON2_THREADS` | Argon2id cost settings for password hashing. |
+| `PASSWORD_HASH_LEN`, `SALT_SIZE` | Password hash and salt sizes in bytes. |
+| `LOG_LEVEL`, `LOG_FORMAT` | `debug`, `info`, `warn`, or `error`, and `json` or text logging. |
+| `KFARM_AGENT_HTTP_PROXY`, `KFARM_AGENT_NO_PROXY` | Optional proxy settings written to every worker's `agent.env`. Leave empty on hosts with direct internet access. The default bypass list keeps coordinator and storage traffic off the proxy. |
+| `KFARM_CERT_SANS` | Optional subject alternative names override for the generated self-signed certificate. |
 
-### Agent SSH Credentials
+Worker-specific settings such as `KFARM_THREADS`, `KFARM_DOWNLOAD_THREADS`, `KFARM_STORAGE_PATH`, and `KFARM_MIN_FREE_SPACE_GB` are written from the registration form. The full agent table and local run instructions are in [`agent/README.md`](agent/README.md). See [`coordinator/README.md`](coordinator/README.md) for backend development details.
 
-When registering a worker, provide SSH access credentials:
+## Development and tests
 
-- **Password auth:** `ssh_password` field in registration payload
-- **Key auth:** `ssh_key` field in registration payload, contains the ed25519 private key itself
+Requirements for local development:
 
-The coordinator generates two separate key pairs for every worker:
+- Go 1.27 or newer for the coordinator.
+- Python 3 to run the worker agent and its tests.
+- Node.js 20 or newer and npm for the frontend build and Playwright checks.
 
-- **HTTP signing key** used by the agent for RFC 9421 request signatures
-- **Managed SSH key** used by the web terminal, its public half is written to the login user's `~/.ssh/authorized_keys`
-
-Ansible then copies a single-file standard-library Python agent to `/opt/kfarm/agent.py`, writes `/opt/kfarm/agent.env` with the worker identifier and signing seed, and starts `kfarm-agent.service`. Hosts without systemd get a nohup process instead. Docker is not required on agent hosts.
-
-## Usage
-
-### Register and log in
-
-Open the coordinator address, press `Register` under the login form, fill in a
-username, email and password, and the new account signs in immediately. New
-accounts get the regular user role; the bootstrap administrator from `.env`
-keeps access to administrative actions.
-
-The same flow over the API:
-
-```bash
-curl -k -X POST https://localhost:9000/api/users/register \
-  -H 'Content-Type: application/json' \
-  -d '{"username":"username","email":"email@example.com","password":"password"}'
-
-export TOKEN=$(curl -sk https://localhost:9000/api/users/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"email@example.com","password":"password"}' \
-  | jq -r .access_token)
-```
-
-### Register a worker (via API)
-
-```bash
-curl -k -X POST https://localhost:9000/api/workers/register \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"worker-1","host":"192.168.1.10","ssh_port":22,"ssh_user":"admin","ssh_password":"password","threads":4,"storage_path":"/var/lib/worker","min_free_space_gb":10}'
-```
-
-### Register a worker (via key auth)
-
-```bash
-KEY=$(jq -Rs . < ~/.ssh/id_ed25519)
-curl -k -X POST https://localhost:9000/api/workers/register \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d "{\"name\":\"worker-2\",\"host\":\"192.168.1.11\",\"ssh_port\":22,\"ssh_user\":\"admin\",\"ssh_key\":$KEY,\"threads\":4,\"storage_path\":\"/var/lib/worker2\",\"min_free_space_gb\":10}"
-```
-
-### Load a video from a range
-
-A range is an inclusive interval of Kinescope numeric identifiers. Open the UI,
-press `New task`, choose `Parse range`, fill `From` and `To`, pick the workers
-and press `Create task`. The job starts immediately for the current online
-workers and also for workers that register later, because `all` is not frozen
-into a worker snapshot.
-
-`To = 0` means an open-ended range. The coordinator carves the interval into
-blocks, leases a block to each free worker and stores the checkpoint after every
-identifier, so a paused or failed range resumes where it stopped.
-
-The same job through the API:
-
-```bash
-curl -k -X POST https://localhost:9000/api/jobs \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"range-200576340","type":"parse","range":{"from":200576340,"to":200576360},"strategy":"all","block_size":10,"priority":1}'
-
-curl -k -X POST https://localhost:9000/api/jobs/<job_id>/start \
-  -H "Authorization: Bearer $TOKEN"
-```
-
-Every video discovered by a parse job creates and starts its own download job
-(`download video <id>`) without operator action. Download concurrency follows
-the worker thread count: each thread transfers one video, so a worker with four
-threads downloads four videos at once. The agent muxes the separate HLS audio
-rendition into the saved MP4, so playback has sound, and the player exposes
-volume and mute controls. Live progress appears in the video table and in the
-`Auto-download` card. The `Pause` and `Stop` buttons on that card apply to every
-active download job.
-
-Deleting a job removes the task and its ranges but keeps every downloaded
-video. The videos become unassigned library entries, and a later job that
-discovers the same source reattaches them instead of downloading the file
-again. A successful download also stores a JPEG preview made from the first
-video frame; the gallery and video cards show it and fall back to the generated
-placeholder when a preview is not available.
-
-A range with many short clips, useful for a quick end-to-end check, is
-`200800100`-`200800120` (most files are under four minutes). The agent downloads
-the media, uploads it to S3 and records the object key. Watch progress under `Tasks` and
-play finished media under `Videos` or `Gallery`; the player uses the presigned
-S3 object and supports HTTP range requests, so seeking works without downloading
-the whole file first.
-
-### Subscribe to real-time updates
-
-```bash
-curl -k -N https://localhost:9000/api/stream/workers/updates \
-  -H "Authorization: Bearer $TOKEN"
-```
-
-### Add a server (Ansible-based remote deployment)
-
-From the coordinator frontend UI, open `Servers` and press `Add server`. The form accepts the host address, SSH port, login, either a password or a private key, thread count, storage path and minimum free space. The coordinator then:
-
-1. Creates the worker record and its signing key pair
-2. Runs `ansible-playbook` inside the backend container against the target host
-3. Installs Python 3 when missing, copies the bundled static ffmpeg (or installs the distro ffmpeg when the worker architecture differs), copies the stdlib agent and its crypto module to `/opt/kfarm`
-4. Writes the worker identifier, coordinator URL and signing seed to `/opt/kfarm/agent.env`
-5. Creates the storage directory, authorizes the managed SSH key and starts the agent under systemd or nohup. A rootless worker whose requested storage path is not writable gets a path under its home directory instead
-6. Runs the systemd unit as the SSH login user, not root
-7. Rolls the worker record back when provisioning fails
-8. Restarting a server restarts the installed agent over SSH; a failed restart leaves the worker offline instead of faking an online status
-
-The worker becomes `idle` after its first signed heartbeat. No agent process runs on the coordinator host.
-
-### SSH Terminal
-
-The web terminal opens a WebSocket to the worker through the coordinator. The browser uses the access token in the query string because WebSocket clients cannot always set an Authorization header:
-
-```text
-wss://<DOMAIN>:9000/api/ssh/<workerId>?token=<access_token>
-```
-
-The terminal connects with the managed SSH key, not with the password or private key entered during registration.
-
-## Testing
+Run the Go checks from `coordinator/`:
 
 ```bash
 cd coordinator
-go build ./...
 go vet ./...
 go test ./...
+go build ./...
 ```
 
-Storage integration tests:
+The default build uses the in-memory storage implementation. The Compose image builds with the `postgres` build tag and runs migrations on startup.
+
+Run the agent tests:
 
 ```bash
-TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/coordinator_test?sslmode=disable' \
-  go test -tags postgres ./internal/storage
+cd agent
+python3 -m unittest discover -s tests -v
 ```
 
-Browser tests run against a deployed stack and expect the bootstrap account from
-`.env`. They cover login, the absence of the previous recursion error, the live
-uptime chip, navigation and the task dialog.
+Build the frontend and run the browser checks:
 
 ```bash
 cd frontend
-npm install
-npx playwright install chromium   # once, when no browser is available
+npm ci
+npm run build
+npx playwright install chromium   # once, when no browser is installed
 npx playwright test
 ```
 
-Point the suite at another stack with `KFARM_BASE_URL`, and at an existing
-Chromium binary with `KFARM_CHROMIUM`:
+The Playwright suite expects a running stack; it defaults to `https://localhost:9000` and the sample credentials from `.env.example`. Point it at your deployment with `KFARM_BASE_URL`, set `KFARM_EMAIL` and `KFARM_PASSWORD` when your bootstrap account differs, and set `KFARM_CHROMIUM` when Chromium is not in the default Playwright location.
 
-## Project Structure
+## Project structure
 
+```text
+kinescope-scrapper/
+|-- agent/                  # worker agent, tests, legacy parser prototype
+|-- coordinator/            # Go/Gin coordinator, migrations, OpenAPI spec
+|-- frontend/               # vanilla JavaScript SPA, Vite build, Playwright tests
+|-- nginx/                  # HTTPS gateway, reverse proxy, certificate bootstrap
+|-- garage/                 # Garage S3 configuration
+|-- certs/                  # TLS certificate mount point; generated certs are git-ignored
+|-- docker-compose.yml      # PostgreSQL, Garage, backend, frontend builder, gateway
+|-- .env.example            # deployment configuration template
+|-- LICENSE
+`-- README.md
 ```
-coordinator/cmd/coordinator/        - coordinator entry point
-coordinator/internal/api/           - HTTP handlers, middleware
-coordinator/internal/services/      - business logic and remote provisioning service
-coordinator/internal/domain/        - domain models
-coordinator/internal/storage/       - in-memory and PostgreSQL storage
-coordinator/internal/utility/       - shared utilities (errors, patch)
-coordinator/pkg/sse/                - SSE pub/sub hub
-agent/                              - standalone Python worker agent and its tests
-frontend/                           - vanilla JavaScript SPA served by the gateway
-nginx/                              - HTTPS gateway and reverse proxy configuration
-docker-compose.yml                  - full stack deployment
-```
+
+- `coordinator/internal/api/` contains the Gin handlers and middleware.
+- `coordinator/internal/services/` contains job scheduling, worker lifecycle, provisioning, video handling, telemetry, users, and views.
+- `coordinator/internal/storage/` contains the in-memory and PostgreSQL stores plus embedded migrations.
+- `agent/tests/test_agent.py` covers metadata parsing, HLS command construction, checkpoint recovery, download scheduling, and configuration validation.
+- `frontend/src/main.js` contains the router, pages, live update handling, lightbox, and dialogs.
+
+## Project health
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Backend tests | Available | Go unit tests cover domain logic, services, and storage. Run `go test ./...` in `coordinator/`. |
+| Agent tests | Available | Python `unittest` suite in `agent/tests/`. |
+| Browser tests | Available | Playwright suite in `frontend/e2e/` runs against a deployed stack. |
+| CI | Not configured | No workflow files are present in the repository; run the commands above locally or in your own pipeline. |
+| API documentation | Available | `coordinator/openapi.yaml` and `coordinator/openapi.html`. |
 
 ## License
 
-Distributed under the MIT License. See LICENSE for more information.
+KFARM is distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
+
+<div align="center">
+
+[GitHub](https://github.com/LammoGit/kinescope-scrapper) | [GitFlic](https://gitflic.ru/project/llamo/kfarm)
+
+</div>
