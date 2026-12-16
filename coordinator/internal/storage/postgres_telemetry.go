@@ -14,7 +14,8 @@ const metricsColumns = `
 	network_load, free_space_bytes, opened_files, active_connections,
 	worker_uptime, identifiers_per_second, requests, found_materials,
 	active_downloads, bytes_per_second, avg_check_speed, avg_download_speed,
-	download_queue_size, repeated_attempts, final_errors, oldest_in_queue`
+	download_queue_size, repeated_attempts, final_errors, oldest_in_queue,
+	updated_at`
 
 func scanMetrics(s rowScanner) (domain.Metrics, error) {
 	var m domain.Metrics
@@ -24,7 +25,7 @@ func scanMetrics(s rowScanner) (domain.Metrics, error) {
 		&m.ActiveConnections, &m.WorkerUptime, &m.IdentifiersPerSecond,
 		&m.Requests, &m.FoundMaterials, &m.ActiveDownloads, &m.BytesPerSecond,
 		&m.AvgCheckSpeed, &m.AvgDownloadSpeed, &m.DownloadQueueSize,
-		&m.RepeatedAttempts, &m.FinalErrors, &m.OldestInQueue,
+		&m.RepeatedAttempts, &m.FinalErrors, &m.OldestInQueue, &m.UpdatedAt,
 	)
 	return m, err
 }

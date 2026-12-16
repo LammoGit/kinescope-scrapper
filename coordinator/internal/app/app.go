@@ -145,12 +145,13 @@ func New(ctx context.Context, hub *sse.Hub, storage st.Storage) (*App, error) {
 	// Initialize video service
 	{
 		s3URL := os.Getenv("S3_SERVER_URL")
+		s3UploadURL := os.Getenv("KFARM_AGENT_S3_URL")
 		s3AccessKey := os.Getenv("S3_ACCESS_KEY")
 		s3SecretKey := os.Getenv("S3_SECRET_KEY")
 		s3Region := os.Getenv("S3_REGION")
 		s3Bucket := os.Getenv("S3_BUCKET")
 
-		videoService, err := services.NewVideoService(ctx, hub, storage, s3URL, s3Region, s3Bucket, s3AccessKey, s3SecretKey)
+		videoService, err := services.NewVideoService(ctx, hub, storage, s3URL, s3UploadURL, s3Region, s3Bucket, s3AccessKey, s3SecretKey)
 		if err != nil {
 			return app, err
 		}

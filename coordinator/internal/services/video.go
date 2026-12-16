@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +22,7 @@ import (
 var (
 	ErrVideoStorageUnavailable = utility.NewInternalError("video storage is not configured")
 	ErrS3EndpointInvalid       = utility.NewInternalError("given S3 endpoint is invalid")
+	ErrVideoThumbnailNotFound  = utility.NewNotFoundError("thumbnail is not available for this video")
 )
 
 // Constants
@@ -40,13 +42,19 @@ type S3Storage struct {
 
 // VideoService exposes downloaded videos
 type VideoService struct {
-	storage st.Storage
-	s3      *S3Storage
-	hub     *sse.Hub
+	storage  st.Storage
+	s3       *S3Storage
+	s3Upload *S3Storage
+	hub      *sse.Hub
+	// registerMu serializes source-url deduplication because several worker
+	// threads may report the same page at the same time.
+	registerMu sync.Mutex
 }
 
-// NewVideoService creates a new VideoService
-func NewVideoService(_ context.Context, hub *sse.Hub, storage st.Storage, s3URL, s3Region, s3Bucket, s3AccessKey, s3SecretKey string) (*VideoService, error) {
+// NewVideoService creates a new VideoService. s3URL is used for links handed to
+// browsers, while s3UploadURL is used for links handed to workers. They may
+// differ when workers reach the coordinator through another hostname.
+func NewVideoService(_ context.Context, hub *sse.Hub, storage st.Storage, s3URL, s3UploadURL, s3Region, s3Bucket, s3AccessKey, s3SecretKey string) (*VideoService, error) {
 	if storage == nil {
 		return nil, ErrVideoStorageUnavailable
 	}
@@ -55,11 +63,19 @@ func NewVideoService(_ context.Context, hub *sse.Hub, storage st.Storage, s3URL,
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(s3UploadURL) == "" {
+		s3UploadURL = s3URL
+	}
+	s3Upload, err := NewS3Storage(s3UploadURL, s3AccessKey, s3SecretKey, s3Region, s3Bucket)
+	if err != nil {
+		return nil, err
+	}
 
 	return &VideoService{
-		storage: storage,
-		s3:      s3,
-		hub:     hub,
+		storage:  storage,
+		s3:       s3,
+		s3Upload: s3Upload,
+		hub:      hub,
 	}, nil
 }
 
@@ -76,10 +92,34 @@ func (s *VideoService) StorageKey(resourceID int) (string, string) {
 	return s.s3.bucket, fmt.Sprintf("%d", resourceID)
 }
 
+// ThumbnailStorageKey returns the bucket and object key a preview is stored under
+func (s *VideoService) ThumbnailStorageKey(resourceID int) (string, string) {
+	return s.s3.bucket, fmt.Sprintf("%d-thumb.jpg", resourceID)
+}
+
 // UploadLink returns a presigned link a worker uploads a resource to
 func (s *VideoService) UploadLink(resourceID int) (string, error) {
 	bucket, objectKey := s.StorageKey(resourceID)
-	return s.s3.presign("PUT", bucket, objectKey, uploadLinkTTL)
+	return s.s3Upload.presign("PUT", bucket, objectKey, uploadLinkTTL)
+}
+
+// ThumbnailUploadLink returns a presigned link a worker uploads a preview to
+func (s *VideoService) ThumbnailUploadLink(resourceID int) (string, error) {
+	bucket, objectKey := s.ThumbnailStorageKey(resourceID)
+	return s.s3Upload.presign("PUT", bucket, objectKey, uploadLinkTTL)
+}
+
+// ThumbnailLink returns a link the first-frame preview can be loaded from
+func (s *VideoService) ThumbnailLink(ctx context.Context, videoID int) (string, error) {
+	video, err := s.storage.GetVideoByID(ctx, videoID)
+	if err != nil {
+		return "", err
+	}
+	if video.StorageMetadata.ThumbnailKey == "" {
+		return "", ErrVideoThumbnailNotFound
+	}
+
+	return s.s3.presign("GET", video.StorageMetadata.BucketName, video.StorageMetadata.ThumbnailKey, downloadLinkTTL)
 }
 
 // GetVideoByID returns a video with the given id
@@ -119,6 +159,32 @@ func (s *VideoService) AddVideo(ctx context.Context, video domain.Video) error {
 
 // RegisterDiscovered stores metadata of a video found by a parse job
 func (s *VideoService) RegisterDiscovered(ctx context.Context, jobID int, title, sourceURL, downloadURL string) (domain.Video, bool, error) {
+	s.registerMu.Lock()
+	defer s.registerMu.Unlock()
+
+	// A source page is unique media. Overlapping or repeated parse ranges may
+	// discover the same identifier from different jobs, so dedupe globally
+	// instead of only within the current job. This also keeps the download
+	// queue free of duplicate jobs for the same file.
+	global, err := s.storage.GetVideoBySourceURL(ctx, sourceURL)
+	if err == nil {
+		// A video kept after its job was deleted has no owner. Attach it to the
+		// job that found it again and report it as a new find for this job so
+		// its counter and item list include the reused media.
+		if global.JobID == 0 {
+			global.JobID = jobID
+			if err := s.storage.UpdateVideo(ctx, &global); err != nil {
+				return domain.Video{}, false, err
+			}
+			s.publish("video.update", global)
+			return global, true, nil
+		}
+		return global, false, nil
+	}
+	if utility.StatusFromError(err) != 404 {
+		return domain.Video{}, false, err
+	}
+
 	existing, err := s.storage.GetVideosByJobID(ctx, jobID)
 	if err != nil {
 		return domain.Video{}, false, err
@@ -150,8 +216,9 @@ func (s *VideoService) RegisterDiscovered(ctx context.Context, jobID int, title,
 	return video, true, nil
 }
 
-// CompleteDownload records a video object uploaded to S3
-func (s *VideoService) CompleteDownload(ctx context.Context, serverName string, videoID, fileSize int, mimeType, checksum, localPath string) (domain.Video, error) {
+// CompleteDownload records a video object uploaded to S3. A non-empty
+// thumbnailKey stores the first-frame preview uploaded alongside it.
+func (s *VideoService) CompleteDownload(ctx context.Context, serverName string, videoID, fileSize int, mimeType, checksum, localPath, thumbnailKey string) (domain.Video, error) {
 	video, err := s.storage.GetVideoByID(ctx, videoID)
 	if err != nil {
 		return video, err
@@ -166,6 +233,9 @@ func (s *VideoService) CompleteDownload(ctx context.Context, serverName string, 
 	video.StorageMetadata.Checksum = checksum
 	video.StorageMetadata.ServerName = serverName
 	video.StorageMetadata.LocalPath = localPath
+	if thumbnailKey != "" {
+		video.StorageMetadata.ThumbnailKey = thumbnailKey
+	}
 
 	if err := s.storage.UpdateVideo(ctx, &video); err != nil {
 		return video, err
@@ -176,11 +246,21 @@ func (s *VideoService) CompleteDownload(ctx context.Context, serverName string, 
 
 // MarkDownloadFailed marks a video download as failed
 func (s *VideoService) MarkDownloadFailed(ctx context.Context, videoID int) error {
+	return s.setDownloadStatus(ctx, videoID, "error")
+}
+
+// MarkDownloadMissing records that the source no longer serves the video. It is
+// an expected outcome rather than a failure.
+func (s *VideoService) MarkDownloadMissing(ctx context.Context, videoID int) error {
+	return s.setDownloadStatus(ctx, videoID, "missing")
+}
+
+func (s *VideoService) setDownloadStatus(ctx context.Context, videoID int, status string) error {
 	video, err := s.storage.GetVideoByID(ctx, videoID)
 	if err != nil {
 		return err
 	}
-	video.Metadata.Status = "error"
+	video.Metadata.Status = status
 	if err := s.storage.UpdateVideo(ctx, &video); err != nil {
 		return err
 	}

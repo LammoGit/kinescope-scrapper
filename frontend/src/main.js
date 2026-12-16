@@ -1,16 +1,11 @@
 import './styles.css';
+import {
+  $, $$, setHTML, esc, clamp,
+  fmtN, fmtB, fmtDur, fmtDate, fmtTime, fmtEta, ts,
+  HEARTBEAT_TTL_MS, fmtUptime, niceMax,
+} from './lib/format.js';
+import { STATUS_RU, eventText, fmtFiles, plural } from './lib/text.js';
 /* ================= helpers ================= */
-const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
-const setHTML=(el,html)=>{if(el&&el.innerHTML!==html)el.innerHTML=html};
-const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
-const fmtN=n=>new Intl.NumberFormat('ru-RU').format(Math.round(n));
-const fmtB=b=>b>=1e12?(b/1e12).toFixed(2)+' ТБ':b>=1e9?(b/1e9).toFixed(2)+' ГБ':b>=1e6?(b/1e6).toFixed(1)+' МБ':Math.round(b/1e3)+' КБ';
-const fmtDur=s=>{s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return h?h+':'+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0'):m+':'+String(x).padStart(2,'0')};
-const fmtDate=t=>new Date(t).toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit',year:'numeric'});
-const fmtTime=t=>new Date(t).toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-const fmtEta=s=>!isFinite(s)||s<=0?'—':s>3600?Math.floor(s/3600)+' ч '+Math.round(s%3600/60)+' м':s>60?Math.round(s/60)+' мин':Math.round(s)+' с';
-const ts=v=>{if(!v)return null;const t=new Date(v).getTime();return t>0?t:null};
 const THEME_KEY='kfarm.theme';
 const THEME_LABEL={dark:'Тёмная',light:'Светлая',auto:'Системная'};
 const lightQuery=window.matchMedia?window.matchMedia('(prefers-color-scheme: light)'):null;
@@ -21,7 +16,6 @@ function applyTheme(mode,notify){mode=THEME_LABEL[mode]?mode:'dark';localStorage
   $$('.theme-select').forEach(sel=>{sel.value=mode});
   if(notify)toast('Тема: '+THEME_LABEL[mode].toLowerCase(),{type:'info',duration:2200})}
 if(lightQuery){const onScheme=()=>{if(themeMode()==='auto')applyTheme('auto')};if(lightQuery.addEventListener)lightQuery.addEventListener('change',onScheme);else if(lightQuery.addListener)lightQuery.addListener(onScheme)}
-function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 const ICONS={
 grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
 server:'<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h2M11 16.5h2"/>',
@@ -79,12 +73,16 @@ const state={servers:[],videos:[],tasks:[],events:[],views:[],agg:{cpu:[],mem:[]
   ui:{page:'dashboard',sound:true,autoQueue:true,monServer:'all',monRange:60,chartsPaused:false,pausedAt:0,focusTerm:false,
       ev:{q:'',level:'all',result:'all',job:'all',server:'all',period:'all'},evRows:[],
       vQuery:'',vStatus:'all',vServer:'all',vSort:'published_desc',vPage:1,vSel:new Set(),
-      tQuery:'',tFilter:'all',tSel:new Set(),dragging:false,
+      tQuery:'',tFilter:'all',tSel:new Set(),dragging:false,tDownloadsOpen:null,
       gQuery:'',gSort:'new'}};
-const srv=id=>state.servers.find(s=>s.id===id);
-const vid=id=>state.videos.find(v=>v.id===id);
-const task=id=>state.tasks.find(t=>t.id===id);
-const onlineSrvs=()=>state.servers.filter(s=>s.status==='online')
+let serverIndex=new Map(),videoIndex=new Map(),taskIndex=new Map();
+const srv=id=>serverIndex.get(id)||state.servers.find(s=>s.id===id);
+const vid=id=>videoIndex.get(id)||state.videos.find(v=>v.id===id);
+const task=id=>taskIndex.get(id)||state.tasks.find(t=>t.id===id);
+function isServerOnline(s){return !!s&&s.status!=='offline'&&s.status!=='provisioning'&&!!s.lastHeartbeat&&Date.now()-s.lastHeartbeat<=HEARTBEAT_TTL_MS}
+function serverUptime(s){if(!isServerOnline(s))return 0;const base=Number(s.uptimeBase)||0;const at=Number(s.uptimeAt)||0;return base+(at>0?Math.max(0,Date.now()-at)/1000:0)}
+
+const onlineSrvs=()=>state.servers.filter(isServerOnline)
 /* ================= auth & API ================= */
 const API_BASE='/api';
 const TOKEN_KEYS={access:'kfarm.access',refresh:'kfarm.refresh'};
@@ -100,6 +98,9 @@ const Auth={access:localStorage.getItem(TOKEN_KEYS.access)||'',refresh:localStor
     return this.refreshing}
 };
 class ApiError extends Error{constructor(status,message){super(message);this.status=status}}
+function apiErrorMessage(body,fallback){if(!body||typeof body!=='object')return fallback;
+  const list=Array.isArray(body.errors)?body.errors.filter(Boolean).join('; '):'';
+  return list||body.error||body.message||body.detail||fallback}
 function showAuth(){const el=$('#auth-root');if(el)el.hidden=false;document.body.classList.add('auth-lock')}
 function hideAuth(){const el=$('#auth-root');if(el)el.hidden=true;document.body.classList.remove('auth-lock')}
 async function apiFetch(path,opts){
@@ -111,7 +112,7 @@ async function apiFetch(path,opts){
   let res=await send();
   if(res.status===401&&Auth.refresh){(await Auth.doRefresh())&&(res=await send())}
   if(res.status===401){Auth.clear();showAuth();throw new ApiError(401,'Требуется вход в систему')}
-  if(!res.ok){let msg='Ошибка запроса ('+res.status+')';try{const b=await res.json();msg=b.error||b.message||b.detail||msg}catch(e){}throw new ApiError(res.status,msg)}
+  if(!res.ok){let msg='Ошибка запроса ('+res.status+')';try{const b=await res.json();msg=apiErrorMessage(b,msg)}catch(e){}throw new ApiError(res.status,msg)}
   if(res.status===204)return null;
   const ct=(res.headers.get('content-type')||'').toLowerCase();
   if(!ct.includes('json')){const t=await res.text();return t||null}
@@ -119,20 +120,27 @@ async function apiFetch(path,opts){
   return text?JSON.parse(text):null;
 }
 const safe=(path,fallback)=>apiFetch(path).catch(()=>fallback);
-function syncUI(){const el=$('#tb-sync');if(!el)return;el.classList.toggle('busy',api.pending>0);el.innerHTML=icon('cloud',17)}
+function syncUI(){const el=$('#tb-sync');if(!el)return;el.classList.toggle('busy',api.pending>0);if(!el.firstElementChild)el.innerHTML=icon('cloud',17)}
 const api={pending:0,call(){return Promise.resolve({ok:true})}};
 /* ================= backend mapping ================= */
 const SERVER_STATUS={idle:'online',working:'online',upgrading:'provisioning',off:'offline'};
 const TASK_STATUS={created:'queued',validating:'queued',running:'running',pausing:'paused',paused:'paused',stopping:'stopped',stopped:'stopped',completed:'done',failed:'failed'};
-function eventKind(e){if(e.level==='Error')return'error';if(e.level==='Warning')return'warn';if(e.result==='fail')return'error';if(String(e.operation_type||'').includes('complete'))return'success';return'info'}
-function mapEvent(e){return{t:ts(e.time)||Date.now(),kind:eventKind(e),msg:e.message,jobId:e.job_id?('tsk-'+e.job_id):null,raw:e}}
+function eventKind(e){if(e.level==='Error')return'error';if(e.level==='Warning')return'warn';if(e.result==='fail')return'error';if(String(e.operation||e.operation_type||'').includes('complete'))return'success';return'info'}
+function mapEvent(e){return{t:ts(e.time)||Date.now(),kind:eventKind(e),msg:eventText(e),jobId:e.job_id?('tsk-'+e.job_id):null,raw:e}}
 function recordServerMetrics(s,m,now){if(!m)return;
+  // Keep heartbeat freshness and the uptime baseline current even when the
+  // numeric snapshot is identical to the previous one.
+  const reportedAt=ts(m.updated_at)||now;
+  s.lastHeartbeat=reportedAt;
+  s.uptimeBase=Number(m.worker_uptime)||0;
+  s.uptimeAt=reportedAt;
+  s.netRate=Number(m.bytes_per_second)||0;
   const sig=[m.cpu_load,m.memory_load,m.disk_load,m.network_load,m.free_space_bytes,m.worker_uptime,m.identifiers_per_second,m.bytes_per_second,m.active_downloads,m.download_queue_size,m.final_errors,m.requests,m.found_materials].join('|');
   if(s.mSig===sig)return;s.mSig=sig;
   const pts=[['cpu',clamp((m.cpu_load||0)*100,0,100)],['mem',clamp((m.memory_load||0)*100,0,100)],
-    ['io',clamp((m.disk_load||0)*100*4,0,100)],['ni',clamp((m.network_load||0)*60,0,100)],['no',clamp((m.network_load||0)*90,0,100)]];
+    ['io',clamp((m.disk_load||0)*100,0,100)],['ni',clamp((m.network_load||0)*60,0,100)],['no',clamp((m.network_load||0)*90,0,100)]];
   pts.forEach(p=>{const buf=s.m[p[0]];buf.push({t:now,v:p[1]});if(buf.length>1800)buf.shift()});
- s.lastHeartbeat=now;if(m.free_space_bytes>0)s.diskUsed=Math.max(0,s.disk-m.free_space_bytes)}
+  if(m.free_space_bytes>0)s.diskUsed=Math.max(0,s.disk-m.free_space_bytes)}
 function mapServer(w,m,prev){
   const cfg=w.config||{};const free=(m&&m.free_space_bytes)||0;const diskLoad=(m&&m.disk_load)||0;
   let disk=prev?prev.disk:Math.max(1e11,(cfg.min_free_space_gb||10)*4e9);
@@ -141,10 +149,10 @@ function mapServer(w,m,prev){
   const region=hostParts.length>1&&!/^\d+$/.test(lastPart)?lastPart.toUpperCase():'LAN';
   const s={id:'srv-'+w.id,nid:w.id,label:cfg.name||('worker-'+w.id),host:cfg.host||'',port:cfg.ssh_port||22,user:cfg.ssh_user||'root',
     version:w.version||'—',
-    region,flag:'🖥️',cpu:Math.max(1,cfg.threads||1),minFree:Math.max(0,cfg.min_free_space_gb||0),disk,
+    region,cpu:Math.max(1,cfg.threads||1),minFree:Math.max(0,cfg.min_free_space_gb||0),disk,
     base:prev?prev.base:{cpu:0,mem:0},status:SERVER_STATUS[w.status]||'offline',diskUsed:0,
-    lastHeartbeat:prev?prev.lastHeartbeat:NOW,mSig:prev?prev.mSig:null,
-uptimeBase:prev?prev.uptimeBase:0,uptimeAt:prev?prev.uptimeAt:0,
+    lastHeartbeat:(m&&ts(m.updated_at))||(prev?prev.lastHeartbeat:0),mSig:prev?prev.mSig:null,
+uptimeBase:prev?prev.uptimeBase:0,uptimeAt:prev?prev.uptimeAt:0,netRate:prev?prev.netRate:0,
     m:prev?prev.m:{cpu:[],mem:[],io:[],ni:[],no:[]},provLog:[]};
   s.diskUsed=Math.max(0,Math.min(s.disk,free>0?s.disk-free:(prev?prev.diskUsed:0)));
   recordServerMetrics(s,m,Date.now());return s}
@@ -162,48 +170,84 @@ function serverAlerts(s){
 function mapVideo(v){
   const meta=v.metadata||{},sm=v.storage_metadata||{};const size=meta.file_size||0;
   const match=String(meta.source_url||'').match(/(\d{3,})(?!.*\d)/);const kid=match?+match[1]:v.id;
-  const raw=String(meta.status||'').toLowerCase();let status='found';
-  if(raw==='done'||raw==='downloaded'||raw==='completed')status='done';
-  else if(raw==='downloading'||raw==='in_progress')status='downloading';
-  else if(raw==='error'||raw==='failed')status='error';
-  else if(sm.local_path&&ts(meta.downloaded_at))status='done';
-  const server=state.servers.find(s=>s.label===sm.server_name||s.host===sm.server_name);
+  const raw=String(meta.status||'').toLowerCase();let baseStatus='found';
+  if(raw==='done'||raw==='downloaded'||raw==='completed')baseStatus='done';
+  else if(raw==='downloading'||raw==='in_progress')baseStatus='downloading';
+  else if(raw==='missing'||raw==='not_found')baseStatus='missing';
+  else if(raw==='error'||raw==='failed')baseStatus='error';
+  else if(sm.local_path&&ts(meta.downloaded_at))baseStatus='done';
   const found=ts(meta.found_at)||Date.now();
   const downloaded=ts(meta.downloaded_at)||0;
-  return{id:'vid-'+v.id,nid:v.id,kid,title:meta.title||('Видео '+kid),duration:Math.max(1,Math.round(size/125000)),publishedAt:found,
-    size,status,serverId:server?server.id:null,path:sm.local_path||null,addedAt:found,downloadUrl:meta.download_url||null,
-    finishedAt:status==='done'&&downloaded?downloaded:null,jobId:v.job_id||null,raw:v}}
+  const duration=Number(meta.duration_seconds||meta.duration)||null;
+  return{id:'vid-'+v.id,nid:v.id,kid,title:meta.title||('Видео '+kid),duration,publishedAt:found,
+    size,status:baseStatus,serverId:null,path:sm.local_path||null,addedAt:found,downloadUrl:meta.download_url||null,
+    thumb:sm.thumbnail_key?API_BASE+'/service/video/'+v.id+'/thumbnail?v='+encodeURIComponent(sm.thumbnail_key):null,
+    dlBytes:0,dlSpeed:0,finishedAt:baseStatus==='done'&&downloaded?downloaded:null,jobId:v.job_id||null,raw:v,
+    baseStatus,downloaded}}
+// A video stays "found" in its own metadata until a worker finishes the file.
+// Refresh the dynamic fields from indexes built in rebuildCore so the cost is
+// O(videos + jobs) instead of scanning every job for every video.
+function refreshVideo(v,downloads,serverByName){
+  const download=downloads.get(v.nid);
+  const status=download?'downloading':v.baseStatus;
+  v.status=status;
+  const meta=v.raw&&v.raw.storage_metadata||{};
+  const server=serverByName.get(meta.server_name);
+  v.serverId=server?server.id:null;
+  v.dlBytes=download?(Number(download.bytes)||0):0;
+  v.dlSpeed=download?(Number(download.speed)||0):0;
+  v.finishedAt=status==='done'&&v.downloaded?v.downloaded:null;
+}
 function jobLog(job,events){
   const lines=events.filter(e=>e.raw&&e.raw.job_id===job.id).slice(0,20).reverse();
-  if(!lines.length)return['[ok] задача '+(job.status||'created')];
-  return lines.map(e=>(e.raw.result==='success'?'[ok] ':'[warn] ')+e.raw.message);
+  if(!lines.length)return['[ok] задача '+(STATUS_RU[job.status]||job.status||'создана')];
+  return lines.map(e=>(e.raw.result==='success'?'[ok] ':'[warn] ')+eventText(e.raw));
 }
-function mapTask(job,jm,events,videos){
+function mapTask(job,jm,events,videoMap,foundByJob){
   const cfg=job.config||{},range=cfg.range||{},ranges=job.ranges||[];
-  const type=cfg.type||'parse';const status=taskStatusFor(job.status);
+  const type=cfg.type||'parse';
+  let status=taskStatusFor(job.status);
   const scanned=type==='parse'?ranges.reduce((a,r)=>a+clamp((r.next_id||0)-r.range_start,0,r.range_end-r.range_start+1),0):0;
   const open=type==='parse'&&!(range.to>0);
   const total=type==='parse'?(open?0:Math.max(0,range.to-range.from+1)):(cfg.items||[]).length;
-  const found=job.found||(videos||[]).filter(v=>v.jobId===job.id).length||0;
-		const items=(cfg.items||[]).map(it=>{
-    const v = state.videos.find(x => x.nid === it.video_id);
-    const realStatus = v ? v.status : (it.status || 'pending');
-    return {
-        videoId:'vid-'+it.video_id,
-        status: realStatus,
-        bytes: v ? v.size : (it.bytes || 0),
-        speed: it.speed || 0,
-        serverId: it.server_id ? ('srv-'+it.server_id) : null
-    };
-});
-  const done=items.filter(it=>it.status==='done').length;
-  const speed=jm?(type==='parse'?(jm.identifiers_per_second||0):(jm.bytes_per_second||0)/1e6):0;
-  const remaining=type==='parse'?(open?0:Math.max(0,total-scanned)):items.reduce((a,it)=>{const v=vid(it.videoId);return a+(v?Math.max(0,v.size-it.bytes):0)},0)/1e6;
-  return{id:'tsk-'+job.id,nid:job.id,type,title:type==='parse'?(open?('Парсинг от '+fmtN(range.from)):('Парсинг '+fmtN(range.from)+' – '+fmtN(range.to))):('Скачивание · '+(cfg.items||[]).length+' видео'),
+  const found=Math.max(job.found||0,(foundByJob&&foundByJob.get(job.id))||0);
+  const jobActive=job.status==='running'||job.status==='created'||job.status==='pausing';
+  const items=(cfg.items||[]).map(it=>{
+    const v=videoMap.get(Number(it.video_id));
+    const itemStatus=String(it.status||'');
+    const terminal=itemStatus==='done'||itemStatus==='missing'||itemStatus==='error';
+    // A stopped/paused job may still carry a stale "downloading" item from its
+    // worker lease. Do not keep painting it as active once the job is stopped.
+    let realStatus;
+    if(terminal)realStatus=itemStatus;
+    else if(job.status==='paused'||job.status==='pausing')realStatus='paused';
+    else if(job.status==='stopped'||job.status==='stopping'||job.status==='failed')realStatus='stopped';
+    else if(itemStatus==='downloading'&&jobActive)realStatus='downloading';
+    else realStatus=(v&&v.status==='downloading'&&jobActive)?'downloading':(v?v.status:'pending');
+    return{videoId:'vid-'+it.video_id,nid:Number(it.video_id),status:realStatus,bytes:it.bytes||(v?v.size:0),speed:jobActive?(it.speed||0):0,
+      serverId:it.server_id?('srv-'+it.server_id):null};
+  });
+  const done=items.filter(it=>it.status==='done'||it.status==='missing'||it.status==='error').length;
+  // A download job is created in the running state, but it only actually runs
+  // once a worker leases its item. Showing all of them as active made the
+  // dashboard look stuck at "22 active tasks" while two files were transferring.
+  if(type==='download'&&status==='running'&&!items.some(it=>it.status==='downloading'))status='queued';
+  const active=items.filter(it=>it.status==='downloading').length;
+  const itemSpeed=type==='download'?items.reduce((a,it)=>a+(it.speed||0),0)/1e6:0;
+  const speed=type==='parse'?(jm?(jm.identifiers_per_second||0):0):(itemSpeed||(jm?(jm.bytes_per_second||0)/1e6:0));
+  const remaining=type==='parse'?(open?0:Math.max(0,total-scanned)):items.reduce((a,it)=>{const v=videoMap.get(it.nid);return a+(v?Math.max(0,v.size-it.bytes):0)},0)/1e6;
+  let title;
+  if(type==='parse')title=open?('Парсинг от '+fmtN(range.from)):('Парсинг '+fmtN(range.from)+' – '+fmtN(range.to));
+  else{
+    const ids=(cfg.items||[]).map(it=>it.video_id);
+    const single=ids.length===1?videoMap.get(Number(ids[0])):null;
+    title=single?single.title:'Скачивание · '+ids.length+' видео';
+  }
+  return{id:'tsk-'+job.id,nid:job.id,type,title,
     params:{from:range.from,to:range.to,strategy:cfg.strategy||'all'},status,order:cfg.priority||0,total,scanned,found,open,rate:speed,speed,eta:speed>0?remaining/speed:0,
     errors:jm?(jm.final_errors||0):0,retries:jm?(jm.repeated_attempts||0):0,requests:jm?(jm.requests||0):0,alerts:[],
-    items,done,createdAt:ts(job.created_at)||NOW,startedAt:ts(job.started_at),
-    finishedAt:ts(job.finished_at),lastLog:0,rr:0,log:jobLog(job,events),raw:job}}
+    items,done,active,createdAt:ts(job.created_at)||NOW,startedAt:ts(job.started_at),
+    finishedAt:ts(job.finished_at),lastLog:0,rr:0,log:jobLog(job,events),rawStatus:job.status,raw:job}}
 function mapView(v){return{id:'vw-'+v.id,nid:v.id,name:v.name,filters:{q:(v.filters&&v.filters.q)||'',status:(v.filters&&v.filters.status)||'all',server:(v.filters&&v.filters.server)||'all',sort:(v.filters&&v.filters.sort)||'published_desc'}}}
 /* ================= data loading ================= */
 async function tryGet(path){try{return await apiFetch(path)}catch(e){if(e.status===401)stopLive();return undefined}}
@@ -237,9 +281,27 @@ function annotateTasks(){
 function rebuildCore(){
   const prev={};state.servers.forEach(s=>{prev[s.nid]=s});
   state.servers=dataCache.workers.map(w=>mapServer(w,dataCache.workerMetrics[w.id],prev[w.id]));
+  serverIndex=new Map(state.servers.map(s=>[s.id,s]));
+  const serverByName=new Map();
+  state.servers.forEach(s=>{if(!serverByName.has(s.label))serverByName.set(s.label,s);if(!serverByName.has(s.host))serverByName.set(s.host,s)});
+  const downloads=new Map();
+  for(const j of dataCache.jobs){
+    const cfg=j.config||{};
+    if(cfg.type!=='download')continue;
+    for(const it of cfg.items||[]){
+      if(it.status==='downloading')downloads.set(Number(it.video_id),it);
+    }
+  }
+  const videoMap=new Map();
+  state.videos.forEach(v=>{refreshVideo(v,downloads,serverByName);videoMap.set(v.nid,v)});
+  const foundByJob=new Map();
+  state.videos.forEach(v=>{if(v.jobId)foundByJob.set(v.jobId,(foundByJob.get(v.jobId)||0)+1)});
   state.events=dataCache.events.map(mapEvent);
-  state.tasks=dataCache.jobs.map(j=>mapTask(j,dataCache.jobMetrics[j.id],state.events,state.videos));
+  state.tasks=dataCache.jobs.map(j=>mapTask(j,dataCache.jobMetrics[j.id],state.events,videoMap,foundByJob));
+  taskIndex=new Map(state.tasks.map(t=>[t.id,t]));
+  videoIndex=new Map(state.videos.map(v=>[v.id,v]));
   annotateTasks();
+  delete dashboardEvents.jobs;
   if(state.servers.length)pushAgg(Date.now());
 }
 async function loadCoreData(){
@@ -257,7 +319,7 @@ async function loadCoreData(){
 }
 async function loadVideos(){
   const page=await tryGet('/service/recommended?limit=1000&offset=0');
-  if(page&&Array.isArray(page.items))state.videos=page.items.map(mapVideo);
+  if(page&&Array.isArray(page.items)){state.videos=page.items.map(mapVideo);rebuildCore()}
 }
 async function loadViews(){
   const views=await tryGet('/views');
@@ -277,8 +339,13 @@ async function bootData(){
 }
 async function login(email,password){
   const res=await fetch(API_BASE+'/users/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})});
-  if(!res.ok){let msg='Не удалось войти';try{const b=await res.json();msg=b.error||b.message||msg}catch(e){}throw new ApiError(res.status,msg)}
+  if(!res.ok){let msg='Не удалось войти';try{const b=await res.json();msg=apiErrorMessage(b,msg)}catch(e){}throw new ApiError(res.status,msg)}
   const data=await res.json();Auth.set(data.access_token,data.refresh_token);await bootData();toast('Добро пожаловать в KFARM',{type:'success'});Sound.online()}
+async function register(username,email,password){
+  const res=await fetch(API_BASE+'/users/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,email,password})});
+  if(!res.ok){let msg='Не удалось зарегистрироваться';try{const b=await res.json();msg=apiErrorMessage(b,msg)}catch(e){}throw new ApiError(res.status,msg)}
+  await login(email,password)
+}
 /* ================= events / toasts / undo ================= */
 function addEvent(kind,msg){state.events.unshift({t:Date.now(),kind,msg});if(state.events.length>60)state.events.pop()}
 const EV_COLORS={success:'var(--green)',info:'var(--cyan)',warn:'var(--amber)',error:'var(--red)'};
@@ -311,7 +378,7 @@ state.servers.forEach(s=>{if(s.status!=='online')return;
     ['cpu','mem','io','ni','no'].forEach(k=>{const buf=s.m[k];const last=buf[buf.length-1];if(!last||now-last.t<400)return;
       buf.push({t:now,v:last.v});if(buf.length>1800)buf.shift();any=true})});
   if(any)pushAgg(now)}
-let pollTimer=null,tickTimer=null,autoStarting=false,coreBusy=false,slowBusy=false;
+let pollTimer=null,slowTimer=null,tickTimer=null,autoStarting=false,coreBusy=false,slowBusy=false;
 let liveSources=null,liveRetry=0,liveRetryTimer=null;
 function mergeWorker(w){const i=dataCache.workers.findIndex(x=>x.id===w.id);if(i<0)dataCache.workers.push(w);else dataCache.workers[i]=w}
 function mergeJob(j){const i=dataCache.jobs.findIndex(x=>x.id===j.id);if(i<0)dataCache.jobs.push(j);else dataCache.jobs[i]=j}
@@ -320,11 +387,17 @@ function patchRange(rangeId,nextId,jobId){
   dataCache.jobs.forEach(j=>{
     if(jobId&&j.id!==jobId)return;
     (j.ranges||[]).forEach(r=>{if(r.id===rangeId&&nextId>r.next_id)r.next_id=nextId})})}
+let liveRefreshQueued=false;
+function queueLiveRefresh(){
+  if(liveRefreshQueued)return;liveRefreshQueued=true;
+  const flush=()=>{liveRefreshQueued=false;rebuildCore();softRefresh()};
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(flush);else setTimeout(flush,0);
+}
 function handleLive(name,data){
   const snapshot=Array.isArray(data),rows=snapshot?data:[data];
   if(name==='worker.update'){if(snapshot)dataCache.workers=rows.slice();else rows.forEach(mergeWorker)}
   else if(name==='worker.delete')rows.forEach(x=>{dataCache.workers=dataCache.workers.filter(w=>w.id!==x.id);delete dataCache.workerMetrics[x.id]});
-  else if(name==='job.update'){if(snapshot)dataCache.jobs=rows.slice();else rows.forEach(mergeJob)}
+  else if(name==='job.update'||name==='job.create'){if(snapshot)dataCache.jobs=rows.slice();else rows.forEach(mergeJob)}
   else if(name==='job.delete'){const ids=rows.reduce((a,x)=>a.concat([x.id,x.job_id].filter(Boolean)),[]);dataCache.jobs=dataCache.jobs.filter(j=>!ids.includes(j.id))}
   else if(name==='worker.metrics'||name==='job.metrics'){
     if(snapshot){
@@ -341,7 +414,7 @@ function handleLive(name,data){
   else if(name==='video.delete'){const gone=rows.reduce((a,x)=>a.concat(x.ids||[x.id]),[]);
     state.videos=state.videos.filter(v=>!gone.includes(v.nid))}
   else return;
-  rebuildCore();softRefresh()}
+  queueLiveRefresh()}
 function scheduleLiveRetry(){
   if(liveRetryTimer||!Auth.access)return;
   const wait=Math.min(30000,1000*Math.pow(2,liveRetry++));
@@ -354,23 +427,23 @@ function stopLive(){
 function startLive(){
   if(liveRetryTimer||!Auth.access)return;
   stopLive();liveSources=[];
-  const base=API_BASE+'/stream';
   const token='token='+encodeURIComponent(Auth.access);
-  const attach=(path,names)=>{
-    const es=new EventSource(base+path+'?'+token);
-    names.forEach(n=>es.addEventListener(n,e=>{try{handleLive(n,JSON.parse(e.data))}catch(err){}}));
-    es.onopen=()=>{liveRetry=0};
-    es.onerror=()=>{es.close();stopLive();scheduleLiveRetry()};
-    liveSources.push(es)};
-  attach('/workers/updates',['worker.update','worker.delete']);
-  attach('/workers/metrics',['worker.metrics']);
-  attach('/jobs/updates',['job.update','job.delete']);
-  attach('/jobs/metrics',['job.metrics']);
-  attach('/videos',['video.update','video.delete']);
-  attach('/events',['event'])}
+  // One EventSource carries every live feed. Separate connections used to
+  // exhaust the browser's six HTTP/1.1 sockets per origin and stall all API
+  // calls once the sixth stream opened.
+  const es=new EventSource(API_BASE+'/stream/updates?'+token);
+  ['worker.update','worker.delete','worker.metrics','job.update','job.create','job.delete','job.metrics','video.update','video.delete','event']
+    .forEach(n=>es.addEventListener(n,e=>{try{handleLive(n,JSON.parse(e.data))}catch(err){}}));
+  es.onopen=()=>{liveRetry=0};
+  es.onerror=()=>{es.close();stopLive();scheduleLiveRetry()};
+  liveSources.push(es)}
 async function request(path,opts,msg){
   api.pending++;api.lastError=null;syncUI();
-  try{const res=await apiFetch(path,opts);if(msg)toast(msg,{type:'success'});return res}
+  try{const res=await apiFetch(path,opts);if(msg)toast(msg,{type:'success'});
+    // Successful empty responses (204/200 without a body, e.g. job lifecycle
+    // actions and deletes) return null from apiFetch. Treat them as success so
+    // callers do not mistake them for failed requests.
+    return res===null?{}:res}
   catch(e){api.lastError=e;if(e.status!==401)toast(e.message||'Ошибка запроса',{type:'error'});return null}
   finally{api.pending--;syncUI()}
 }
@@ -386,18 +459,17 @@ function startPolling(){
   // Slow safety net, live data arrives over SSE
   pollTimer=setInterval(async()=>{if(document.hidden||!Auth.access||coreBusy)return;coreBusy=true;
     try{await loadCoreData();softRefresh();autoQueueTick()}finally{coreBusy=false}},30000);
-  const slow=setInterval(async()=>{if(document.hidden||!Auth.access||slowBusy)return;slowBusy=true;
-    try{await loadVideos();await loadViews();softRefresh()}finally{slowBusy=false}},20000);
-  pollTimer._slow=slow;
+  slowTimer=setInterval(async()=>{if(document.hidden||!Auth.access||slowBusy)return;slowBusy=true;
+    try{await loadVideos();await loadViews();softRefresh()}finally{slowBusy=false}},6000);
   if(!tickTimer)tickTimer=setInterval(uiTick,500)}
-function stopPolling(){stopLive();if(pollTimer){clearInterval(pollTimer);clearInterval(pollTimer._slow);pollTimer=null}if(tickTimer){clearInterval(tickTimer);tickTimer=null}}
+function stopPolling(){stopLive();if(pollTimer){clearInterval(pollTimer);pollTimer=null}if(slowTimer){clearInterval(slowTimer);slowTimer=null}if(tickTimer){clearInterval(tickTimer);tickTimer=null}}
 document.addEventListener('visibilitychange',()=>{if(document.hidden||!Auth.access)return;
   if(!liveSources)startLive();
   loadCoreData().then(()=>{softRefresh();uiTick()})});
 function autoQueueTick(){
   if(!state.ui.autoQueue||autoStarting||!Auth.access)return;
   if(state.tasks.filter(t=>t.status==='running').length>=2)return;
-  const q=state.tasks.filter(t=>t.status==='queued').sort((a,b)=>a.order-b.order)[0];
+  const q=state.tasks.filter(t=>t.status==='queued'&&t.rawStatus==='created').sort((a,b)=>a.order-b.order)[0];
   if(!q)return;autoStarting=true;
   request('/jobs/'+q.nid+'/start',{method:'POST'})
     .then(()=>loadCoreData().then(softRefresh))
@@ -408,7 +480,7 @@ async function setPriority(t,priority){
   return request('/jobs/'+t.nid,{method:'PATCH',body:JSON.stringify({config:cfg})})}
 function taskStatusFor(status){return TASK_STATUS[status]||'queued'}
 /* ================= charts ================= */
-function niceMax(v){if(v<=0)return 1;const p=Math.pow(10,Math.floor(Math.log10(v)));const n=v/p;return(n<=1?1:n<=2?2:n<=5?5:10)*p}
+
 function createChart(canvas,cfg){const ctx=canvas.getContext('2d');let W=0,H=0,hover=null;
   function resize(){const dpr=Math.min(window.devicePixelRatio||1,2);W=canvas.clientWidth;H=canvas.clientHeight;canvas.width=Math.max(1,W*dpr);canvas.height=Math.max(1,H*dpr);ctx.setTransform(dpr,0,0,dpr,0,0)}
   resize();const ro=new ResizeObserver(resize);ro.observe(canvas);
@@ -447,23 +519,59 @@ function spark(buf,color,w,h){w=w||110;h=h||34;const pts=buf.slice(-40);if(pts.l
 /* ================= video thumbnails ================= */
 function posterImg(v,style,alt){const hue=Number(v.kid)%360;const label=String(v.kid).slice(-5);
   const svg='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl('+hue+',45%,16%)"/><stop offset="1" stop-color="hsl('+((hue+70)%360)+',55%,8%)"/></linearGradient></defs><rect width="320" height="180" fill="url(#g)"/><path d="M160 52l38 22v44l-38 22-38-22V74z" fill="none" stroke="#22d3ee" stroke-width="3"/><path d="M152 82v28l22-14z" fill="#22d3ee"/><text x="160" y="160" text-anchor="middle" font-family="monospace" font-size="13" fill="#8f9ab8">'+label+'</text></svg>';
-  return '<img src="data:image/svg+xml,'+encodeURIComponent(svg)+'"'+(style?' style="'+style+'"':'')+' alt="'+esc(alt||('Видео '+v.kid))+'" loading="lazy">'}
+  const fallback='data:image/svg+xml,'+encodeURIComponent(svg);
+  const attrs=(style?' style="'+style+'"':'')+' alt="'+esc(alt||('Видео '+v.kid))+'" loading="lazy"';
+  if(v.thumb)return '<img src="'+esc(v.thumb)+'"'+attrs+' data-fallback="'+esc(fallback)+'" onerror="if(this.dataset.fallback){this.onerror=null;this.src=this.dataset.fallback}">';
+  return '<img src="'+fallback+'"'+attrs+'>'}
 /* ================= router / shell ================= */
 const NAV=[['dashboard','Обзор','grid','системная сводка'],['servers','Серверы','server','пул агентов'],['monitoring','Мониторинг','activity','метрики · ssh'],['tasks','Задачи','tasks','парсинг · скачивание'],['videos','База видео','db','метаданные kinescope'],['gallery','Галерея','film','листалка']];
 let page=null,navSig='';
-function renderNav(){const counts={servers:state.servers.length,tasks:state.tasks.filter(t=>t.status==='running'||t.status==='queued').length,videos:state.videos.length,gallery:state.videos.filter(v=>v.status==='done').length};
+function renderNav(){const nav=$('#nav');if(!nav)return;
+  const counts={servers:state.servers.length,tasks:state.tasks.filter(t=>t.status==='running'||t.status==='queued').length,videos:state.videos.length,gallery:state.videos.filter(v=>v.status==='done').length};
   const sig=state.ui.page+'|'+counts.servers+'|'+counts.tasks+'|'+counts.videos+'|'+counts.gallery;
   if(sig===navSig)return;navSig=sig;
-  $('#nav').innerHTML=NAV.map(n=>'<a href="#/'+n[0]+'" class="'+(state.ui.page===n[0]?'on':'')+'">'+icon(n[2],18)+'<span>'+n[1]+'</span>'+(counts[n[0]]!=null?'<span class="cnt">'+counts[n[0]]+'</span>':'')+'</a>').join('')}
+  // Build the menu once. Counts and the active item are patched in place so
+  // live data updates never replace the links or replay their hover styles.
+  if(!nav.childElementCount){
+    nav.innerHTML=NAV.map(n=>'<a href="#/'+n[0]+'" data-nav="'+n[0]+'">'+icon(n[2],18)+'<span>'+n[1]+'</span>'+(counts[n[0]]!=null?'<span class="cnt" data-nav-cnt="'+n[0]+'"></span>':'')+'</a>').join('');
+  }
+  NAV.forEach(n=>{
+    const a=nav.querySelector('[data-nav="'+n[0]+'"]');if(!a)return;
+    const on=state.ui.page===n[0];
+    if(a.classList.contains('on')!==on)a.classList.toggle('on',on);
+    const cnt=a.querySelector('[data-nav-cnt]');
+    if(cnt)setText(cnt,String(counts[n[0]]));
+  })}
 function updateTopbar(){const n=NAV.find(x=>x[0]===state.ui.page)||NAV[0];
 
-  $('#tb-title').textContent=n[1];$('#tb-sub').textContent=n[3]+' · '+fmtTime(Date.now());
-  $('#tb-clock').textContent=fmtTime(Date.now());
+  setText($('#tb-title'),n[1]);setText($('#tb-sub'),n[3]);
+  setText($('#tb-clock'),fmtTime(Date.now()));
 
-  const on=onlineSrvs().length;setHTML($('#tb-agents'),icon('server',14)+' агенты <b>'+on+'/'+state.servers.length+'</b>');
-  const sbAgents=$('#sb-agents');if(sbAgents)sbAgents.textContent=on+'/'+state.servers.length;const sbCore=$('#sb-core');if(sbCore)sbCore.textContent=Auth.access?'healthy':'offline';
-  const no=state.agg.no.length?state.agg.no[state.agg.no.length-1].v:0;
-  setHTML($('#tb-net'),icon('download',14)+' <b>'+no.toFixed(1)+'</b> МБ/с');
+  const on=onlineSrvs().length;
+  const agentsEl=$('#tb-agents');
+  if(agentsEl){
+    if(!agentsEl.querySelector('b'))agentsEl.innerHTML=icon('server',14)+' агенты <b></b>';
+    setText(agentsEl.querySelector('b'),on+'/'+state.servers.length);
+  }
+  const liveChip=$('#tb-live'),liveLabel=$('#tb-live-label'),liveTime=$('#tb-uptime');
+  if(liveChip&&liveLabel&&liveTime){
+    const online=onlineSrvs();
+    const live=online.length>0;
+    liveChip.classList.toggle('off',!live);
+    const text=live?'ONLINE':'OFFLINE';
+    setText(liveLabel,text);
+    const uptime=live?fmtUptime(Math.max(...online.map(serverUptime))):'0';
+    setText(liveTime,uptime);
+    liveChip.title=live?'Аптайм фермы: '+uptime:'Нет онлайн-агентов';
+  }
+  const sbAgents=$('#sb-agents');if(sbAgents)setText(sbAgents,on+'/'+state.servers.length);
+  const sbCore=$('#sb-core');if(sbCore)setText(sbCore,Auth.access?'healthy':'offline');
+  const netRate=onlineSrvs().reduce((a,s)=>a+(s.netRate||0),0)/1e6;
+  const netEl=$('#tb-net');
+  if(netEl){
+    if(!netEl.querySelector('b'))netEl.innerHTML=icon('download',14)+' <b></b> МБ/с';
+    setText(netEl.querySelector('b'),netRate.toFixed(1));
+  }
   const snd=$('#snd-btn');if(snd&&snd.dataset.on!==String(state.ui.sound)){snd.dataset.on=String(state.ui.sound);snd.innerHTML=icon(state.ui.sound?'sound':'mute',17)}
   renderNav()}
 function navigate(){const h=(location.hash||'#/dashboard').slice(2);const name=h.split('?')[0];
@@ -475,17 +583,211 @@ function refresh(){if(!page)return;if(page.destroy)page.destroy();const el=$('#p
 window.addEventListener('hashchange',navigate);
 function go(p){if(state.ui.page===p)refresh();else location.hash='#/'+p}
 /* ================= shared UI bits ================= */
-const STATUS_RU={online:'онлайн',offline:'офлайн',provisioning:'установка',restarting:'рестарт',done:'готово',found:'найдено',downloading:'качается',error:'ошибка',running:'выполняется',queued:'в очереди',paused:'пауза',stopped:'остановлено',failed:'сбой'};
 const badge=s=>'<span class="badge b-'+s+'"><i></i>'+(STATUS_RU[s]||s)+'</span>';
+const srvTag=s=>'<span class="srv-tag">'+icon('server',12)+esc(s.label)+'</span>';
 const last=(buf)=>buf.length?buf[buf.length-1].v:0;
 function loadRows(s){const cpu=last(s.m.cpu),mem=last(s.m.mem),dp=s.diskUsed/s.disk*100;
   return'<div class="loadrow"><span>CPU</span><div class="bar"><i style="width:'+cpu+'%"></i></div><span class="val">'+Math.round(cpu)+'%</span></div>'+
   '<div class="loadrow"><span>MEM</span><div class="bar m"><i style="width:'+mem+'%"></i></div><span class="val">'+Math.round(mem)+'%</span></div>'+
   '<div class="loadrow"><span>Диск</span><div class="bar a"><i style="width:'+dp+'%"></i></div><span class="val">'+Math.round(dp)+'%</span></div>'}
+function patchLoadRows(root,s){
+  const vals=[last(s.m.cpu),last(s.m.mem),s.diskUsed/s.disk*100];
+  root.querySelectorAll('.loadrow').forEach((row,i)=>{
+    const bar=row.querySelector('.bar>i');const w=vals[i]+'%';
+    if(bar&&bar.style.width!==w)bar.style.width=w;
+    const val=row.querySelector('.val');if(val)setText(val,Math.round(vals[i])+'%');
+  });
+}
+function setBadge(el,status){
+  if(!el||el.dataset.status===status)return;
+  el.dataset.status=status;el.className='badge b-'+status;
+  el.innerHTML='<i></i>'+(STATUS_RU[status]||status);
+}
 function taskProgress(t){return t.type==='parse'?(t.total?t.scanned/t.total*100:(t.open?0:0)):(t.total?t.done/t.total*100:0)}
-function taskSub(t){return t.type==='parse'?(t.open?fmtN(t.scanned)+' ID · найдено '+t.found:fmtN(t.scanned)+' / '+fmtN(t.total)+' ID · найдено '+t.found):t.done+' / '+t.total+' файлов'}
-function taskSpeed(t){return t.status!=='running'?'—':t.type==='parse'?fmtN(t.speed)+' ID/с':t.speed.toFixed(0)+' МБ/с'}
+function taskIndeterminate(t){return t.status==='running'&&(t.type==='download'?t.done<t.total:!(t.total>0))}
+function taskSub(t){return t.type==='parse'?(t.open?fmtN(t.scanned)+' ID · найдено '+t.found:fmtN(t.scanned)+' / '+fmtN(t.total)+' ID · найдено '+t.found):t.done+' / '+fmtFiles(t.total)}
+function taskSpeed(t){if(t.status!=='running')return'—';if(t.type==='parse')return t.speed>0?fmtN(t.speed)+' ID/с':'—';return t.speed>0?t.speed.toFixed(1)+' МБ/с':'—'}
+const sizeText=b=>Number(b)>0?fmtB(b):'—';
+const durText=s=>Number(s)>0?fmtDur(s):'—';
+function setText(el,v){if(el&&el.textContent!==v)el.textContent=v}
+function setHidden(el,h){if(el&&el.hidden!==h)el.hidden=h}
+function setClass(el,c){if(el&&el.className!==c)el.className=c}
+function taskRowHtml(t){
+  return '<div class="card trow" data-action="task-open" data-id="'+t.id+'" data-tid="'+t.id+'">'+
+   '<input type="checkbox" data-change="t-check" data-id="'+t.id+'" aria-label="Выбрать">'+
+   '<span class="grip" data-f="grip"></span>'+
+   '<span class="ttype '+t.type+'">'+icon(t.type==='parse'?'search':'download',18)+'</span>'+
+   '<div style="min-width:0"><div class="name" data-f="name"></div><div class="params" data-f="params"></div><div class="trow-alert" data-f="alerts" style="display:none"></div></div>'+
+   '<div class="prog"><div class="bar" data-f="barwrap"><i data-f="bar"></i></div><div class="sub"><span data-f="sub"></span><span data-f="pct"></span></div></div>'+
+   '<div class="speed"><span data-f="speed"></span><small data-f="eta"></small></div>'+
+   '<div class="acts"><span class="badge" data-f="badge"></span>'+
+    '<button class="ibtn" data-action="task-start" data-id="'+t.id+'" data-f="act-start" title="Запустить">'+icon('play',15)+'</button>'+
+    '<button class="ibtn" data-action="task-pause" data-id="'+t.id+'" data-f="act-pause" title="Пауза">'+icon('pause',15)+'</button>'+
+    '<button class="ibtn danger" data-action="task-stop" data-id="'+t.id+'" data-f="act-stop" title="Остановить">'+icon('stop',14)+'</button>'+
+    '<button class="ibtn" data-action="task-repeat" data-id="'+t.id+'" data-f="act-repeat" title="Повторить">'+icon('refresh',15)+'</button>'+
+    '<button class="ibtn danger" data-action="task-del" data-id="'+t.id+'" data-f="act-del" title="Удалить">'+icon('trash',15)+'</button>'+
+   '</div></div>';
+}
+function patchTaskRow(row,t){
+  const q=f=>row.querySelector('[data-f="'+f+'"]');
+  const sel=state.ui.tSel.has(t.id);
+  setClass(row,'card trow'+(sel?' sel':''));
+  const drag=String(t.status==='queued'&&t.rawStatus==='created');
+  if(row.getAttribute('draggable')!==drag)row.setAttribute('draggable',drag);
+  const cb=row.querySelector('input[type=checkbox]');
+  if(cb&&cb.checked!==sel)cb.checked=sel;
+  const grip=q('grip');
+  const gtitle=t.status==='queued'?'Перетащите для смены приоритета':'';
+  if(grip){if(grip.title!==gtitle)grip.title=gtitle;
+    const gstate=t.status==='queued'&&t.rawStatus==='created'?'on':'off';
+    if(grip.dataset.on!==gstate){grip.dataset.on=gstate;grip.innerHTML=gstate==='on'?icon('grip',15):''}}
+  setText(q('name'),t.title);
+  setText(q('params'),t.type==='parse'?fmtN(t.params.from)+' → '+fmtN(t.params.to)+' · '+t.params.strategy:'стратегия: '+t.params.strategy+' · '+fmtFiles(t.total));
+  const al=q('alerts');
+  if(al){const sig=(t.alerts||[]).join('|');
+    if(al.dataset.sig!==sig){al.dataset.sig=sig;al.innerHTML=t.alerts.length?icon('alert',11)+' '+t.alerts.map(esc).join(' · '):''}
+    setHidden(al,!t.alerts.length)}
+  const pct=taskProgress(t);const ind=taskIndeterminate(t);
+  const wrap=q('barwrap');if(wrap)setClass(wrap,'bar'+(t.status==='running'?' run':'')+(ind?' indeterminate':''));
+  const bar=q('bar');if(bar){const w=pct+'%';if(bar.style.width!==w)bar.style.width=w}
+  setText(q('sub'),taskSub(t));
+  setText(q('pct'),ind?'качается':Math.round(pct)+'%');
+  setText(q('speed'),taskSpeed(t));
+  setText(q('eta'),'ETA '+fmtEta(t.eta));
+  const badgeEl=q('badge');
+  if(badgeEl&&badgeEl.dataset.status!==t.status){badgeEl.dataset.status=t.status;badgeEl.className='badge b-'+t.status;badgeEl.innerHTML='<i></i>'+(STATUS_RU[t.status]||t.status)}
+  const canStart=t.status==='paused'||(t.status==='queued'&&t.rawStatus==='created');
+  const start=q('act-start');setHidden(start,!canStart);
+  if(start&&start.title!==(t.status==='paused'?'Продолжить':'Запустить'))start.title=t.status==='paused'?'Продолжить':'Запустить';
+  setHidden(q('act-pause'),t.status!=='running');
+  setHidden(q('act-stop'),!(t.status==='running'||t.status==='paused'));
+  setHidden(q('act-repeat'),!['done','stopped','failed'].includes(t.status));
+  setHidden(q('act-del'),false);
+}
+function downloadPctLabel(t){
+  const pct=taskProgress(t);
+  const dlBytes=t.items.reduce((a,it)=>a+(it.bytes||0),0);
+  const live=t.active>0;
+  return t.status==='error'?'ошибка':live?(dlBytes>0?fmtB(dlBytes):'качается'):Math.round(pct)+'%';
+}
+function downloadRowHtml(t){
+  const id=t.id;
+  return '<div class="dlrow" data-action="task-open" data-id="'+id+'" data-dlid="'+id+'">'+
+   '<span class="dl-dot" data-f="dldot"></span>'+
+   '<span class="dl-title" data-f="dltitle"></span>'+
+   '<span class="badge" data-f="dlbadge"></span>'+
+   '<span class="dl-pct mono" data-f="dlpct"></span>'+
+   '<span class="dl-speed mono" data-f="dlspeed"></span>'+
+   '<span class="dl-acts">'+
+    '<button class="ibtn" data-action="task-pause" data-id="'+id+'" data-f="dl-pause" title="Пауза">'+icon('pause',13)+'</button>'+
+    '<button class="ibtn danger" data-action="task-stop" data-id="'+id+'" data-f="dl-stop" title="Остановить">'+icon('stop',12)+'</button>'+
+    '<button class="ibtn" data-action="task-start" data-id="'+id+'" data-f="dl-start" title="Запустить">'+icon('play',13)+'</button>'+
+    '<button class="ibtn" data-action="task-repeat" data-id="'+id+'" data-f="dl-repeat" title="Повторить">'+icon('refresh',13)+'</button>'+
+    '<button class="ibtn danger" data-action="task-del" data-id="'+id+'" data-f="dl-del" title="Удалить">'+icon('trash',13)+'</button>'+
+   '</span></div>';
+}
+function patchDownloadRow(row,t){
+  const q=f=>row.querySelector('[data-f="'+f+'"]');
+  setClass(q('dldot'),'dl-dot '+t.status);
+  const title=q('dltitle');if(title&&title.textContent!==t.title)title.textContent=t.title;
+  if(title&&title.title!==t.title)title.title=t.title;
+  const badgeEl=q('dlbadge');
+  if(badgeEl&&badgeEl.dataset.status!==t.status){badgeEl.dataset.status=t.status;badgeEl.className='badge b-'+t.status;badgeEl.innerHTML='<i></i>'+(STATUS_RU[t.status]||t.status)}
+  setText(q('dlpct'),downloadPctLabel(t));
+  setText(q('dlspeed'),taskSpeed(t));
+  setHidden(q('dl-pause'),t.status!=='running');
+  setHidden(q('dl-stop'),!(t.status==='running'||t.status==='paused'));
+  const start=q('dl-start');
+  const canStart=t.status==='paused'||(t.status==='queued'&&t.rawStatus==='created');
+  setHidden(start,!canStart);
+  if(start){const title=t.status==='paused'?'Продолжить':'Запустить';if(start.title!==title)start.title=title}
+  setHidden(q('dl-repeat'),!['done','stopped','failed'].includes(t.status));
+  setHidden(q('dl-del'),false);
+}
+function downloadSummary(dls){
+  const total=dls.reduce((a,t)=>a+t.total,0);
+  // "error" is terminal too. Excluding it left the header stuck at "32/47"
+  // with a loading bar even after every file had finished or failed.
+  const completed=dls.reduce((a,t)=>a+t.items.filter(it=>it.status==='done'||it.status==='missing'||it.status==='error').length,0);
+  const failed=dls.reduce((a,t)=>a+t.items.filter(it=>it.status==='error').length,0);
+  const pct=total?completed/total*100:0;
+  const running=dls.filter(t=>t.status==='running');
+  const queued=dls.filter(t=>t.status==='queued').length;
+  const stopped=dls.filter(t=>t.status==='stopped').length;
+  const paused=dls.filter(t=>t.status==='paused').length;
+  const pending=dls.some(t=>t.items.some(it=>!['done','missing','error'].includes(it.status)));
+  const speed=running.reduce((a,t)=>a+t.speed,0);
+  const activeBytes=running.reduce((a,t)=>a+t.items.reduce((b,it)=>b+(it.bytes||0),0),0);
+  const open=state.ui.tDownloadsOpen===null?dls.length<=8:state.ui.tDownloadsOpen;
+  const canPause=running.length>0||queued>0;
+  const canResume=paused>0;
+  const canStop=canPause||canResume;
+  const stateText=running.length?'качается '+running.length:queued?'ожидает агента '+queued:paused?'на паузе '+paused:stopped?'остановлено '+stopped:'завершено';
+  const subText=pending?(running.length?'в процессе':queued?'ожидает агента':paused?'на паузе':stopped?'остановлено':'в процессе'):'завершено';
+  return {total,completed,failed,pct,running,queued,stopped,paused,pending,speed,activeBytes,open,canPause,canResume,canStop,stateText,subText};
+}
+function downloadGroupHtml(){
+  return '<div class="card dlg" data-f="dlg">'+
+   '<div class="dlg-head">'+
+    '<span class="ttype download">'+icon('download',18)+'</span>'+
+    '<div class="dlg-name"><b>Автоскачивание</b><small data-f="dlsummary"></small></div>'+
+    '<div class="dlg-prog"><div class="bar" data-f="dlbarwrap"><i data-f="dlbar"></i></div><div class="sub"><span data-f="dlcount"></span><span data-f="dlstate"></span></div></div>'+
+    '<div class="dlg-speed"><span data-f="dlspeedall"></span><small data-f="dlsub"></small></div>'+
+    '<div class="dlg-acts">'+
+      '<button class="btn sm dlg-pause" data-action="t-dl-pause" data-f="dl-pause" title="Приостановить все загрузки">'+icon('pause',12)+'<span>Пауза</span></button>'+
+      '<button class="btn sm dlg-resume" data-action="t-dl-resume" data-f="dl-resume" title="Продолжить все загрузки">'+icon('play',12)+'<span>Дальше</span></button>'+
+      '<button class="btn sm danger dlg-stop" data-action="t-dl-stop" data-f="dl-stop" title="Остановить автоскачивание">'+icon('stop',12)+'<span>Стоп</span></button>'+
+      '<button class="ibtn" data-action="t-dl-toggle" data-f="dl-toggle"><span data-f="chevL">'+icon('chevL',15)+'</span><span data-f="chevR">'+icon('chevR',15)+'</span></button>'+
+    '</div>'+
+   '</div>'+
+   '<div class="dlg-rows" data-f="dlrows"></div>'+
+  '</div>';
+}
+function patchDownloadGroup(dlg,dls,rowMap){
+  const g=downloadSummary(dls);
+  const q=f=>dlg.querySelector('[data-f="'+f+'"]');
+  setText(q('dlsummary'),dls.length+' видео · '+g.stateText+(g.activeBytes?' · '+fmtB(g.activeBytes):'')+(g.queued?' · в очереди '+g.queued:'')+(g.failed?' · ошибок '+g.failed:''));
+  const wrap=q('dlbarwrap');if(wrap)setClass(wrap,'bar'+(g.running.length?' run indeterminate':''));
+  const bar=q('dlbar');if(bar){const w=g.pct+'%';if(bar.style.width!==w)bar.style.width=w}
+  setText(q('dlcount'),g.completed+' / '+fmtFiles(g.total));
+  setText(q('dlstate'),g.running.length?'качается':g.paused?'пауза':g.pending?'ожидает':Math.round(g.pct)+'%');
+  setText(q('dlspeedall'),g.speed>0?g.speed.toFixed(1)+' МБ/с':'—');
+  setText(q('dlsub'),g.subText);
+  setHidden(q('dl-pause'),!g.canPause);
+  setHidden(q('dl-resume'),!g.canResume);
+  setHidden(q('dl-stop'),!g.canStop);
+  const toggle=q('dl-toggle');if(toggle){const title=g.open?'Свернуть':'Развернуть';if(toggle.title!==title)toggle.title=title}
+  setHidden(q('chevL'),!g.open);setHidden(q('chevR'),g.open);
+  const rowsBox=q('dlrows');
+  if(rowsBox){
+    const boxDisplay=g.open?'':'none';if(rowsBox.style.display!==boxDisplay)rowsBox.style.display=boxDisplay;
+    if(!g.open){
+      if(rowMap.size){for(const row of rowMap.values())row.remove();rowMap.clear()}
+      if(rowsBox.childElementCount)rowsBox.innerHTML='';
+    }else{
+      const ids=new Set(dls.map(t=>t.id));
+      for(const [id,row] of rowMap){if(!ids.has(id)){row.remove();rowMap.delete(id)}}
+      dls.forEach((t,i)=>{
+        let row=rowMap.get(t.id);
+        if(!row){const tmp=document.createElement('div');tmp.innerHTML=downloadRowHtml(t);row=tmp.firstElementChild;patchDownloadRow(row,t);rowMap.set(t.id,row)}
+        else patchDownloadRow(row,t);
+        if(rowsBox.children[i]!==row)rowsBox.insertBefore(row,rowsBox.children[i]||null);
+      });
+    }
+  }
+}
 /* ================= PAGE: dashboard ================= */
+function dashboardEvents(){
+  return state.events.filter(e=>{
+    const raw=e.raw||{};
+    const op=String(raw.operation||'');
+    const job=raw.job_id?(dashboardEvents.jobs||(dashboardEvents.jobs=new Map(dataCache.jobs.map(j=>[j.id,j])))).get(raw.job_id):null;
+    // Individual auto-download jobs produce a created/started pair each.
+    // Keep those in the journal, but do not flood the live feed with them.
+    if(job&&job.config&&job.config.type==='download'&&['create','running'].includes(op))return false;
+    return true;
+  }).slice(0,14);
+}
 const Pages={};
 Pages.dashboard={charts:[],
 render(el){const done=state.videos.filter(v=>v.status==='done');const bytes=done.reduce((a,v)=>a+v.size,0);
@@ -510,36 +812,104 @@ render(el){const done=state.videos.filter(v=>v.status==='done');const bytes=done
   this.charts=[createChart($('#ch-agg'),{fill:true,unit:' МБ/с',fmt:v=>v.toFixed(0),series:[
     {label:'in',color:'#34d399',data:()=>state.agg.ni},{label:'out',color:'#f472b6',data:()=>state.agg.no}]})];
   this.update()},
-update(){const feed=$('#dash-feed');const evs=state.events.slice(0,14);
-  const feedSig=evs.map(e=>e.t+e.msg).join('|');if(feed&&feed._sig!==feedSig){feed._sig=feedSig;feed.innerHTML=evs.map(e=>'<div class="ev"><i style="background:'+(EV_COLORS[e.kind]||'var(--cyan)')+'"></i><span>'+esc(e.msg)+'</span><time>'+fmtTime(e.t)+'</time></div>').join('')}
-  const ag=$('#dash-agents');const agSig=state.servers.map(s=>s.id+'|'+s.status+'|'+s.label+'|'+Math.round(last(s.m.cpu))+'|'+Math.round(last(s.m.mem))+'|'+Math.round(s.diskUsed/s.disk*100)).join(';');
-  if(ag&&ag._sig!==agSig){ag._sig=agSig;ag.innerHTML=state.servers.map(s=>'<div class="card agmini" data-action="srv-open" data-id="'+s.id+'"><div class="t">'+badge(s.status)+'<b>'+s.label+'</b><span class="dim mono" style="margin-left:auto;font-size:10px">'+s.flag+' '+s.region+'</span></div>'+loadRows(s)+'</div>').join('')}
+update(){const feed=$('#dash-feed');const evs=dashboardEvents();
+  const feedSig=evs.map(e=>e.t+e.msg).join('|');if(feed&&feed._sig!==feedSig){feed._sig=feedSig;feed.innerHTML=evs.length?evs.map(e=>'<div class="ev"><i style="background:'+(EV_COLORS[e.kind]||'var(--cyan)')+'"></i><span>'+esc(e.msg)+'</span><time>'+fmtTime(e.t)+'</time></div>').join(''):'<div class="feed-empty">Пока нет событий — они появятся при работе агентов.</div>'}
+  const ag=$('#dash-agents');
+  if(ag){
+    const rows=ag._rows||(ag._rows=new Map());
+    const ids=new Set(state.servers.map(s=>s.id));
+    for(const [id,node] of rows){if(!ids.has(id)){node.remove();rows.delete(id)}}
+    state.servers.forEach((s,i)=>{
+      let node=rows.get(s.id);
+      if(!node){
+        const tmp=document.createElement('div');
+        tmp.innerHTML='<div class="card agmini" data-action="srv-open" data-id="'+s.id+'"><div class="t"><span class="badge" data-f="badge"></span><b data-f="label"></b><span class="dim mono" style="margin-left:auto;font-size:10px" data-f="region"></span></div>'+loadRows(s)+'</div>';
+        node=tmp.firstElementChild;rows.set(s.id,node);
+      }
+      const q=f=>node.querySelector('[data-f="'+f+'"]');
+      setBadge(q('badge'),s.status);
+      setText(q('label'),s.label);
+      setText(q('region'),s.region);
+      patchLoadRows(node,s);
+      if(ag.children[i]!==node)ag.insertBefore(node,ag.children[i]||null);
+    });
+  }
   const done=state.videos.filter(v=>v.status==='done');const bytes=done.reduce((a,v)=>a+v.size,0);
   const vals=[onlineSrvs().length+'<span class="dim" style="font-size:18px"> / '+state.servers.length+'</span>',fmtN(state.videos.length),fmtB(bytes),state.tasks.filter(t=>t.status==='running').length];
   vals.forEach((v,i)=>{const e=$('[data-stat="'+i+'"]');if(e&&e.innerHTML!==v)e.innerHTML=v})},
 tick(){this.update()},
 destroy(){this.charts.forEach(c=>c.destroy());this.charts=[]}};
 /* ================= PAGE: servers ================= */
-Pages.servers={
-render(el){el.innerHTML='<div class="toolbar reveal"><div class="grow mut" style="font-size:13px">Бэкенд подключается по SSH и устанавливает агент через Ansible — сервер попадает в пул исполнителей.</div><button class="btn pri" data-action="add-server">'+icon('plus',15)+' Добавить сервер</button></div><div class="srv-grid" id="srv-grid"></div>';this._seen=false;this.update()},
-update(){const g=$('#srv-grid');if(!g)return;const reveal=this._seen?'':' reveal';this._seen=true;
-  const sig=state.servers.map(s=>[s.id,s.status,s.label,s.host,s.cpu,s.minFree,s.disk,s.diskUsed,Math.round(last(s.m.cpu)),Math.round(last(s.m.mem)),s.version,s.lastHeartbeat,serverAlerts(s).join(',')].join(':')).join('|');
-  if(g._sig===sig&&g.childElementCount)return;g._sig=sig;
-  g.innerHTML=state.servers.map((s,i)=>{const vids=state.videos.filter(v=>v.serverId===s.id&&v.status==='done').length;
-   return'<div class="card srv'+reveal+'" style="--d:'+(i*.05)+'s" data-action="srv-open" data-id="'+s.id+'">'+
-   '<div class="head">'+badge(s.status)+'<b>'+esc(s.label)+'</b><span style="margin-left:auto;font-size:15px">'+s.flag+'</span></div>'+
-   '<div class="host">'+esc(s.user)+'@'+esc(s.host)+':'+s.port+' · '+s.region+'</div>'+
-   '<div class="specs"><span>'+icon('cpu',13)+s.cpu+' потоков</span><span>'+icon('hdd',13)+'мин. свободно '+s.minFree+' ГБ</span></div>'+
+function serverCardHtml(s,reveal){
+  return '<div class="card srv'+reveal+'" data-action="srv-open" data-id="'+s.id+'">'+
+   '<div class="head"><span class="badge" data-f="badge"></span><b data-f="label"></b><span style="margin-left:auto;color:var(--cyan)">'+icon('server',16)+'</span></div>'+
+   '<div class="host" data-f="host"></div>'+
+   '<div class="specs" data-f="specs"></div>'+
    loadRows(s)+
-   (serverAlerts(s).length?'<div class="srv-alert">'+icon('alert',13)+' '+serverAlerts(s).map(esc).join(' · ')+'</div>':'')+
-   (s.status==='provisioning'?'<div class="provlog">'+s.provLog.map(l=>'<div class="'+(l.c||'')+'">'+esc(l.text)+'</div>').join('')+'<div><span class="spin"></span> выполняется…</div></div>':'')+
-   '<div class="foot"><span class="meta">'+vids+' видео · '+fmtB(s.diskUsed)+' занято</span>'+
+   '<div class="srv-alert" data-f="alerts" style="display:none"></div>'+
+   '<div class="provlog" data-f="provlog" style="display:none"></div>'+
+   '<div class="foot"><span class="meta" data-f="meta"></span>'+
    '<button class="ibtn" data-action="srv-term" data-id="'+s.id+'" title="SSH-терминал">'+icon('term',15)+'</button>'+
    '<button class="ibtn" data-action="srv-restart" data-id="'+s.id+'" title="Перезапустить агент">'+icon('refresh',15)+'</button>'+
-   '<button class="ibtn danger" data-action="srv-del" data-id="'+s.id+'" title="Удалить из пула">'+icon('trash',15)+'</button></div></div>'}).join('')},
+   '<button class="ibtn danger" data-action="srv-del" data-id="'+s.id+'" title="Удалить из пула">'+icon('trash',15)+'</button></div></div>';
+}
+function patchServerCard(card,s){
+  const q=f=>card.querySelector('[data-f="'+f+'"]');
+  setBadge(q('badge'),s.status);
+  setText(q('label'),s.label);
+  setText(q('host'),s.user+'@'+s.host+':'+s.port+' · '+s.region);
+  setHTML(q('specs'),'<span>'+icon('cpu',13)+s.cpu+' потоков</span><span>'+icon('hdd',13)+'мин. свободно '+s.minFree+' ГБ</span>');
+  patchLoadRows(card,s);
+  const alerts=serverAlerts(s);const al=q('alerts');
+  if(al){
+    const sig=alerts.join('|');
+    if(al.dataset.sig!==sig){al.dataset.sig=sig;al.innerHTML=alerts.length?icon('alert',13)+' '+alerts.map(esc).join(' · '):''}
+    al.style.display=alerts.length?'':'none';
+  }
+  const prov=q('provlog');
+  if(prov){
+    if(s.status==='provisioning'){
+      setHTML(prov,s.provLog.map(l=>'<div class="'+(l.c||'')+'">'+esc(l.text)+'</div>').join('')+'<div><span class="spin"></span> выполняется…</div>');
+      prov.style.display='';
+    }else{
+      prov.style.display='none';
+      if(prov.childElementCount)prov.innerHTML='';
+    }
+  }
+  const vids=state.videos.filter(v=>v.serverId===s.id&&v.status==='done').length;
+  setText(q('meta'),vids+' видео · '+fmtB(s.diskUsed)+' занято');
+}
+Pages.servers={
+render(el){el.innerHTML='<div class="toolbar reveal"><div class="grow mut" style="font-size:13px">Бэкенд подключается по SSH и устанавливает агент через Ansible — сервер попадает в пул исполнителей.</div><button class="btn pri" data-action="add-server">'+icon('plus',15)+' Добавить сервер</button></div><div class="srv-grid" id="srv-grid"></div>';this._seen=false;this._rows=new Map();this.update()},
+update(){const g=$('#srv-grid');if(!g)return;const reveal=this._seen?'':' reveal';this._seen=true;
+  const rows=this._rows||(this._rows=new Map());
+  const ids=new Set(state.servers.map(s=>s.id));
+  for(const [id,node] of rows){if(!ids.has(id)){node.remove();rows.delete(id)}}
+  state.servers.forEach((s,i)=>{
+    let node=rows.get(s.id);
+    if(!node){const tmp=document.createElement('div');tmp.innerHTML=serverCardHtml(s,reveal);node=tmp.firstElementChild;rows.set(s.id,node)}
+    patchServerCard(node,s);
+    if(g.children[i]!==node)g.insertBefore(node,g.children[i]||null);
+  });
+},
 tick(){this.update()},
 };
 /* ================= PAGE: monitoring ================= */
+function monTaskHtml(t){
+  return '<div class="atask" data-action="task-open" data-id="'+t.id+'" data-mtid="'+t.id+'" style="cursor:pointer">'+
+   '<div class="t"><span class="badge b-'+t.type+'"><i></i>'+t.type+'</span><b data-f="title"></b><span class="pct" data-f="pct"></span></div>'+
+   '<div class="bar" data-f="barwrap"><i data-f="bar"></i></div>'+
+   '<div class="mut mono" style="font-size:10.5px;margin-top:6px" data-f="sub"></div></div>';
+}
+function patchMonTask(node,t){
+  const q=f=>node.querySelector('[data-f="'+f+'"]');
+  const pct=taskProgress(t);const ind=taskIndeterminate(t);
+  setText(q('title'),t.title);
+  setText(q('pct'),ind?'качается':Math.round(pct)+'%');
+  const wrap=q('barwrap');if(wrap)setClass(wrap,'bar'+(t.status==='running'?' run':'')+(ind?' indeterminate':''));
+  const bar=q('bar');if(bar){const w=pct+'%';if(bar.style.width!==w)bar.style.width=w}
+  setText(q('sub'),taskSub(t)+' · '+taskSpeed(t));
+}
 Pages.monitoring={charts:[],
 render(el){const sid=state.ui.monServer;const s=sid==='all'?null:srv(sid);
   const src=k=>s?s.m[k]:state.agg[k];
@@ -551,7 +921,7 @@ state.servers.map(x=>'<button class="chip '+(sid===x.id?'on':'')+'" data-action=
   '<div class="mon-grid">'+
    [['CPU','cpu','ch-cpu',[['CPU %','#22d3ee','cpu']],100,'%'],
     ['Память','mem','ch-mem',[['MEM %','#a78bfa','mem']],100,'%'],
-    ['Диск · I/O','io','ch-io',[['MB/s','#fbbf24','io']],0,' МБ/с'],
+    ['Диск · загрузка','io','ch-io',[['загрузка','#fbbf24','io']],100,'%'],
     ['Сеть','no','ch-net',[['входящий','#34d399','ni'],['исходящий','#f472b6','no']],0,' МБ/с']]
    .map((c,i)=>'<div class="card chart-card reveal" style="--d:'+(i*.06)+'s"><div class="card-h">'+icon(c[1]==='cpu'?'cpu':c[1]==='mem'?'ram':c[1]==='io'?'hdd':'net',16)+'<h3>'+c[0]+'</h3><span class="cur" id="cur-'+c[1]+'" style="color:'+c[3][0][1]+'"></span></div>'+
     '<div class="card-b"><div class="legend">'+c[3].map(l=>'<span><i style="background:'+l[1]+'"></i>'+l[0]+'</span>').join('')+'</div><div class="chart-box"><canvas id="'+c[2]+'"></canvas></div></div></div>').join('')+
@@ -572,16 +942,33 @@ state.servers.map(x=>'<button class="chip '+(sid===x.id?'on':'')+'" data-action=
   const mk=(id,series,max,unit,fmt)=>createChart($(id),{fill:true,max,unit,fmt,series:series.map(x=>({label:x[0],color:x[1],data:()=>{const cur=state.ui.monServer==='all'?null:srv(state.ui.monServer);return cur?cur.m[x[2]]:state.agg[x[2]]}}))});
   this.charts=[mk('#ch-cpu',[['CPU','#22d3ee','cpu']],100,'%',v=>Math.round(v)),
     mk('#ch-mem',[['MEM','#a78bfa','mem']],100,'%',v=>Math.round(v)),
-    mk('#ch-io',[['I/O','#fbbf24','io']],0,' МБ/с',v=>v.toFixed(0)),
+    mk('#ch-io',[['загрузка','#fbbf24','io']],100,'%',v=>Math.round(v)),
     mk('#ch-net',[['in','#34d399','ni'],['out','#f472b6','no']],0,' МБ/с',v=>v.toFixed(0))];
   Term.mount($('#term-holder'),s||onlineSrvs()[0]||state.servers[0]);
   this._evAt=Date.now();this.loadEvents();
   this.update()},
 update(){const sid=state.ui.monServer;const s=sid==='all'?null:srv(sid);const src=k=>s?s.m[k]:state.agg[k];
-  [['cpu','%'],['mem','%'],['io',' МБ/с'],['no',' МБ/с']].forEach(p=>{const e=$('#cur-'+p[0]);if(e)e.textContent=last(src(p[0])).toFixed(p[0]==='cpu'||p[0]==='mem'?0:1)+p[1]});
-  const mt=$('#mon-tasks');if(mt){const ts=state.tasks.filter(t=>t.status==='running'||t.status==='paused').filter(t=>!s||t.type==='parse'||(t.items&&t.items.some(i=>i.serverId===s.id)));
-    const sig=ts.map(t=>t.id+'|'+t.status+'|'+t.scanned+'|'+t.found+'|'+t.done+'|'+Math.round(t.speed)+'|'+Math.round(taskProgress(t))).join(';');
-    if(mt._sig!==sig){mt._sig=sig;mt.innerHTML=ts.length?ts.map(t=>'<div class="atask" data-action="task-open" data-id="'+t.id+'" style="cursor:pointer"><div class="t"><span class="badge b-'+t.type+'"><i></i>'+t.type+'</span><b>'+esc(t.title)+'</b><span class="pct">'+Math.round(taskProgress(t))+'%</span></div><div class="bar run"><i style="width:'+taskProgress(t)+'%"></i></div><div class="mut mono" style="font-size:10.5px;margin-top:6px">'+taskSub(t)+' · '+taskSpeed(t)+'</div></div>').join(''):'<div class="empty" style="padding:26px">'+icon('check',26)+'<div>Нет активных задач на этом агенте</div></div>'}}
+  [['cpu','%'],['mem','%'],['io','%'],['no',' МБ/с']].forEach(p=>{const e=$('#cur-'+p[0]);if(e)e.textContent=last(src(p[0])).toFixed(p[0]==='io'?0:(p[0]==='cpu'||p[0]==='mem'?0:1))+p[1]});
+  const mt=$('#mon-tasks');
+  if(mt){
+    const ts=state.tasks.filter(t=>t.status==='running'||(t.status==='paused'&&t.type==='parse')).filter(t=>!s||t.type==='parse'||(t.items&&t.items.some(i=>i.serverId===s.id)));
+    const rows=mt._rows||(mt._rows=new Map());
+    const ids=new Set(ts.map(t=>t.id));
+    for(const [id,node] of rows){if(!ids.has(id)){node.remove();rows.delete(id)}}
+    const empty=mt.querySelector(':scope > .empty');
+    if(!ts.length){
+      for(const node of rows.values())node.remove();rows.clear();
+      if(!empty)mt.innerHTML='<div class="empty" style="padding:26px">'+icon('check',26)+'<div>Нет активных задач на этом агенте</div></div>';
+    }else{
+      if(empty)empty.remove();
+      ts.forEach((t,i)=>{
+        let node=rows.get(t.id);
+        if(!node){const tmp=document.createElement('div');tmp.innerHTML=monTaskHtml(t);node=tmp.firstElementChild;rows.set(t.id,node)}
+        patchMonTask(node,t);
+        if(mt.children[i]!==node)mt.insertBefore(node,mt.children[i]||null);
+      });
+    }
+  }
   if(Date.now()-(this._evAt||0)>4000){this._evAt=Date.now();this.loadEvents()}},
 loadEvents(){const f=state.ui.ev;const qs=new URLSearchParams({limit:'200'});
   if(f.q)qs.set('q',f.q);if(f.level!=='all')qs.set('level',f.level);if(f.result!=='all')qs.set('result',f.result);
@@ -590,13 +977,34 @@ loadEvents(){const f=state.ui.ev;const qs=new URLSearchParams({limit:'200'});
   apiFetch('/events?'+qs.toString()).then(rows=>{state.ui.evRows=Array.isArray(rows)?rows:[];this.renderEvents()}).catch(()=>{state.ui.evRows=[];this.renderEvents()})},
 renderEvents(){const box=$('#ev-list');if(!box)return;const rows=state.ui.evRows;
   const cnt=$('#ev-count');if(cnt)cnt.textContent=rows.length+' записей';
-  if(!rows.length){box.innerHTML='<div class="empty" style="padding:26px">'+icon('search',24)+'<div>Ничего не найдено</div></div>';return}
-  box.innerHTML=rows.map(e=>{const lvl=String(e.level||'Info').toLowerCase();
-    return'<div class="evrow"><time class="mono">'+fmtDate(e.time)+' '+fmtTime(e.time)+'</time><span class="lvl l-'+lvl+'">'+esc(e.level)+'</span>'+
+  if(!rows.length){
+    if(box._rows){for(const node of box._rows.values())node.remove();box._rows.clear()}
+    if(!box.querySelector(':scope > .empty'))box.innerHTML='<div class="empty" style="padding:26px">'+icon('search',24)+'<div>Ничего не найдено</div></div>';
+    return;
+  }
+  const empty=box.querySelector(':scope > .empty');if(empty)empty.remove();
+  const map=box._rows||(box._rows=new Map());
+  const seen={};
+  const items=rows.map(e=>{
+    const base=[e.time,e.level,e.component,e.job_id,e.worker_id,e.range_id,e.resource_id,e.operation||e.operation_type,e.result,e.error_code,e.message].join('|');
+    seen[base]=(seen[base]||0)+1;
+    const key=base+'#'+seen[base];
+    const lvl=String(e.level||'Info').toLowerCase();
+    const html='<div class="evrow"><time class="mono">'+fmtDate(e.time)+' '+fmtTime(e.time)+'</time><span class="lvl l-'+lvl+'">'+esc(e.level)+'</span>'+
      '<span class="cmp mono">'+esc(e.component||'—')+'</span>'+
-     '<span class="meta">'+[e.job_id?'job '+e.job_id:'',e.worker_id?'srv '+e.worker_id:'',e.range_id?'block '+e.range_id:'',e.resource_id?'id '+e.resource_id:''].filter(Boolean).map(esc).join(' · ')+'</span>'+
-     '<span class="op">'+esc(e.operation_type||'')+' <b class="'+(e.result==='success'?'ok':'bad')+'">'+esc(e.result||'')+'</b>'+(e.error_code?' ('+e.error_code+')':'')+'</span>'+
-     '<span class="msg">'+esc(e.message||'')+'</span></div>'}).join('')},
+     '<span class="meta">'+[e.job_id?'задача '+e.job_id:'',e.worker_id?'агент '+e.worker_id:'',e.range_id?'блок '+e.range_id:'',e.resource_id?'id '+e.resource_id:''].filter(Boolean).map(esc).join(' · ')+'</span>'+
+     '<span class="op">'+esc(e.operation||e.operation_type||'')+' <b class="'+(e.result==='success'?'ok':'bad')+'">'+esc(e.result||'')+'</b>'+(e.error_code?' ('+e.error_code+')':'')+'</span>'+
+     '<span class="msg">'+esc(eventText(e))+'</span></div>';
+    return{key,html};
+  });
+  const ids=new Set(items.map(x=>x.key));
+  for(const [id,node] of map){if(!ids.has(id)){node.remove();map.delete(id)}}
+  items.forEach((x,i)=>{
+    let node=map.get(x.key);
+    if(!node){const tmp=document.createElement('div');tmp.innerHTML=x.html;node=tmp.firstElementChild;map.set(x.key,node)}
+    if(box.children[i]!==node)box.insertBefore(node,box.children[i]||null);
+  });
+},
 tick(){this.update()},
 mount(){if(state.ui.focusTerm){state.ui.focusTerm=false;const i=$('#term-input');if(i){i.focus();i.scrollIntoView({block:'center',behavior:'smooth'})}}},
 destroy(){this.charts.forEach(c=>c.destroy());this.charts=[];Term.closeAll()}};
@@ -610,9 +1018,12 @@ mount(holder,s){if(!s){holder.innerHTML='<div class="card"><div class="empty">Н
    '<div class="term-b" id="term-b"></div>'+
    '<div class="term-in"><span class="t-prompt">'+esc(s.user)+'@'+esc(s.label)+'</span><span class="t-dim">:</span><span class="t-path">~</span><span class="t-dim">$&nbsp;</span><input id="term-input" autocomplete="off" spellcheck="false" aria-label="Команда"></div></div>';
   const inp=$('#term-input'),body=$('#term-b');
-  body.textContent=ses.text||'';
-  const append=txt=>{if(!body||ses.gen!==gen)return;ses.text=(ses.text||'')+txt;if(ses.text.length>120000)ses.text=ses.text.slice(-80000);body.textContent=ses.text;body.scrollTop=body.scrollHeight};
-  const strip=txt=>String(txt).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*\x07/g,'');
+  // PTY output uses CRLF (and bare CR for in-place redraws). Browsers do not
+  // reliably treat a bare CR as a visual line break, so normalise it to LF.
+  const nl=txt=>String(txt).replace(/\r\n?/g,'\n');
+  body.textContent=nl(ses.text||'');
+  const append=txt=>{if(!body||ses.gen!==gen)return;ses.text=nl((ses.text||'')+txt);if(ses.text.length>120000)ses.text=ses.text.slice(-80000);body.textContent=ses.text;body.scrollTop=body.scrollHeight};
+  const strip=txt=>nl(String(txt).replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,'').replace(/\x1b\][^\x07]*\x07/g,''));
   const connect=()=>{if(ses.ws&&ses.ws.readyState<2)return;
     const proto=location.protocol==='https:'?'wss:':'ws:';
     const ws=new WebSocket(proto+'//'+location.host+'/api/ssh/'+s.nid+'?token='+encodeURIComponent(Auth.access));
@@ -644,30 +1055,57 @@ render(el){el.innerHTML='<div class="toolbar reveal">'+
   '<button class="btn pri" data-action="new-task">'+icon('plus',15)+' Новая задача</button></div>'+
   '<div id="t-bulk"></div><div class="tlist" id="t-list"></div>'+
   '<div class="mut reveal" style="--d:.2s;font-size:12px;margin-top:14px">'+icon('grip',13)+' Задачи в очереди можно перетаскивать — порядок определяет приоритет автозапуска.</div>';
+  this._painted=false;this._sig='';this._bulkSig=null;this._rows=new Map();this._dlRows=new Map();this._dlg=null;
   this.update()},
 filtered(){let ts=[...state.tasks].sort((a,b)=>{const ra=a.status==='running'?0:a.status==='queued'?1:2;const rb=b.status==='running'?0:b.status==='queued'?1:2;return ra-rb||a.order-b.order});
   if(state.ui.tFilter!=='all')ts=ts.filter(t=>state.ui.tFilter==='stopped'?(t.status==='stopped'||t.status==='failed'||t.status==='paused'):t.status===state.ui.tFilter);
   if(state.ui.tQuery)ts=ts.filter(t=>t.title.toLowerCase().includes(state.ui.tQuery.toLowerCase()));return ts},
 update(){if(state.ui.dragging)return;const list=$('#t-list');if(!list)return;const ts=this.filtered();
-  const sig=state.ui.tFilter+'|'+state.ui.tQuery+'|'+[...state.ui.tSel].sort().join(',')+'|'+ts.map(t=>[t.id,t.status,t.scanned,t.total,t.found,t.speed,t.eta,t.done,t.order,t.type,t.log.length,(t.alerts||[]).join(',')].join(':')).join('|');
-  if(sig===this._sig&&list.childElementCount)return;this._sig=sig;
-  list.innerHTML=ts.length?ts.map((t,i)=>{const pct=taskProgress(t);const sel=state.ui.tSel.has(t.id);
-   const acts=(t.status==='queued'?'<button class="ibtn" data-action="task-start" data-id="'+t.id+'" title="Запустить">'+icon('play',15)+'</button>':'')+
-    (t.status==='running'?'<button class="ibtn" data-action="task-pause" data-id="'+t.id+'" title="Пауза">'+icon('pause',15)+'</button><button class="ibtn danger" data-action="task-stop" data-id="'+t.id+'" title="Остановить">'+icon('stop',14)+'</button>':'')+
-    (t.status==='paused'?'<button class="ibtn" data-action="task-start" data-id="'+t.id+'" title="Продолжить">'+icon('play',15)+'</button><button class="ibtn danger" data-action="task-stop" data-id="'+t.id+'" title="Остановить">'+icon('stop',14)+'</button>':'')+
-    (['done','stopped','failed'].includes(t.status)?'<button class="ibtn" data-action="task-repeat" data-id="'+t.id+'" title="Повторить">'+icon('refresh',15)+'</button>':'')+
-    '<button class="ibtn danger" data-action="task-del" data-id="'+t.id+'" title="Удалить">'+icon('trash',15)+'</button>';
-   return'<div class="card trow reveal'+(sel?' sel':'')+'" style="--d:'+(i*.04)+'s" data-action="task-open" data-id="'+t.id+'" draggable="'+(t.status==='queued')+'" data-tid="'+t.id+'">'+
-   '<input type="checkbox" data-change="t-check" data-id="'+t.id+'"'+(sel?' checked':'')+' aria-label="Выбрать">'+
-   '<span class="grip" title="'+(t.status==='queued'?'Перетащите для смены приоритета':'')+'">'+(t.status==='queued'?icon('grip',15):'')+'</span>'+
-   '<span class="ttype '+t.type+'">'+icon(t.type==='parse'?'search':'download',18)+'</span>'+
-   '<div style="min-width:0"><div class="name">'+esc(t.title)+'</div><div class="params">'+(t.type==='parse'?fmtN(t.params.from)+' → '+fmtN(t.params.to)+' · '+t.params.strategy:'стратегия: '+t.params.strategy+' · '+t.total+' файлов')+'</div>'+(t.alerts.length?'<div class="trow-alert">'+icon('alert',11)+' '+t.alerts.map(esc).join(' · ')+'</div>':'')+'</div>'+
-   '<div class="prog"><div class="bar '+(t.status==='running'?'run':'')+'"><i style="width:'+pct+'%"></i></div><div class="sub"><span>'+taskSub(t)+'</span><span>'+Math.round(pct)+'%</span></div></div>'+
-   '<div class="speed">'+taskSpeed(t)+'<small>ETA '+fmtEta(t.eta)+'</small></div>'+
-   '<div class="acts">'+badge(t.status)+acts+'</div></div>'}).join(''):
-   '<div class="card empty">'+icon('tasks',34)+'<h3>Задач не найдено</h3><p>Создайте задачу парсинга диапазона или скачивания из базы.</p><br><button class="btn pri" data-action="new-task">'+icon('plus',15)+' Новая задача</button></div>';
+  const parses=ts.filter(t=>t.type==='parse');
+  // Download jobs outlive the videos they were created for: deleting a video
+  // leaves a finished/errored job that still points at the old id. Such jobs
+  // made the group claim "32 / 47 files" while every existing video was done.
+  const downloads=ts.filter(t=>t.type==='download').filter(t=>{
+    if(['running','queued','paused','pausing','stopping'].includes(t.status))return true;
+    return t.items.some(it=>vid(it.videoId))});
+  if(!this._rows)this._rows=new Map();
+  if(!this._dlRows)this._dlRows=new Map();
+  // Keyed, in-place reconciliation: existing rows, badges and action buttons
+  // are never replaced while their task lives. Only fields whose value changed
+  // are written to the DOM.
+  const parseIds=new Set(parses.map(t=>t.id));
+  for(const [id,row] of this._rows){if(!parseIds.has(id)){row.remove();this._rows.delete(id)}}
+  const empty=list.querySelector(':scope > .empty');
+  if(!parses.length&&!downloads.length){
+    if(this._dlg){this._dlg.remove();this._dlg=null}
+    for(const row of this._dlRows.values())row.remove();this._dlRows.clear();
+    if(!empty)list.innerHTML='<div class="card empty">'+icon('tasks',34)+'<h3>Задач не найдено</h3><p>Создайте задачу парсинга диапазона или скачивания из базы.</p><br><button class="btn pri" data-action="new-task">'+icon('plus',15)+' Новая задача</button></div>';
+    list.classList.add('live');this._painted=true;
+    this._bulk=null;
+  }else{
+    if(empty)empty.remove();
+    let index=0;
+    for(const t of parses){
+      let row=this._rows.get(t.id);
+      if(!row){const tmp=document.createElement('div');tmp.innerHTML=taskRowHtml(t);row=tmp.firstElementChild;patchTaskRow(row,t);this._rows.set(t.id,row)}
+      else patchTaskRow(row,t);
+      if(list.children[index]!==row)list.insertBefore(row,list.children[index]||null);
+      index++;
+    }
+    let dlg=this._dlg&&this._dlg.isConnected?this._dlg:null;
+    if(!downloads.length){
+      if(dlg){dlg.remove();this._dlg=null}
+      for(const row of this._dlRows.values())row.remove();this._dlRows.clear();
+    }else{
+      if(!dlg){const tmp=document.createElement('div');tmp.innerHTML=downloadGroupHtml();dlg=tmp.firstElementChild;this._dlg=dlg;this._dlRows.clear()}
+      patchDownloadGroup(dlg,downloads,this._dlRows);
+      if(list.children[index]!==dlg)list.insertBefore(dlg,list.children[index]||null);
+    }
+    list.classList.add('live');this._painted=true;
+  }
   const bulk=$('#t-bulk');const n=state.ui.tSel.size;
-  bulk.innerHTML=n?'<div class="bulkbar">'+icon('check',15)+' Выбрано: <b>'+n+'</b><div class="grow"></div><button class="btn sm" data-action="bulk-t-stop">'+icon('stop',13)+' Остановить</button><button class="btn sm danger" data-action="bulk-t-del">'+icon('trash',13)+' Удалить</button><button class="ibtn" data-action="bulk-t-clear">'+icon('x',14)+'</button></div>':''},
+  if(this._bulkSig!==n||(bulk.childElementCount>0)!==(n>0)){this._bulkSig=n;
+    bulk.innerHTML=n?'<div class="bulkbar">'+icon('check',15)+' Выбрано: <b>'+n+'</b><div class="grow"></div><button class="btn sm" data-action="bulk-t-stop">'+icon('stop',13)+' Остановить</button><button class="btn sm danger" data-action="bulk-t-del">'+icon('trash',13)+' Удалить</button><button class="ibtn" data-action="bulk-t-clear">'+icon('x',14)+'</button></div>':''}},
 tick(){this.update()},
 mount(){const list=$('#t-list');let dragId=null;
   list.addEventListener('dragstart',e=>{const row=e.target.closest('[data-tid]');if(!row||row.getAttribute('draggable')!=='true'){e.preventDefault();return}
@@ -682,10 +1120,58 @@ mount(){const list=$('#t-list');let dragId=null;
 };
 /* ================= PAGE: videos ================= */
 const V_PER=12;
+function videoRowHtml(v){
+  return '<tr data-action="v-open" data-id="'+v.id+'" data-vid="'+v.id+'">'+
+   '<td><input type="checkbox" data-change="v-check" data-id="'+v.id+'" aria-label="Выбрать"></td>'+
+   '<td class="mono" style="color:var(--cyan)" data-f="kid"></td>'+
+   '<td style="max-width:340px"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500" data-f="title"></div></td>'+
+   '<td class="mono mut" data-f="duration"></td>'+
+   '<td class="mono mut" data-f="published"></td>'+
+   '<td><span class="badge" data-f="badge"></span><div class="dl-prog mono" data-f="prog" style="display:none"></div></td>'+
+   '<td class="mono mut" data-f="server"></td>'+
+   '<td class="mono mut" data-f="size"></td>'+
+   '<td><div style="display:flex;gap:5px;justify-content:flex-end" data-f="actions"></div></td></tr>';
+}
+function patchVideoRow(row,v,sel){
+  const q=f=>row.querySelector('[data-f="'+f+'"]');
+  if(row.classList.contains('sel')!==sel)row.classList.toggle('sel',sel);
+  const cb=row.querySelector('input[type=checkbox]');if(cb&&cb.checked!==sel)cb.checked=sel;
+  setText(q('kid'),String(v.kid));
+  setText(q('title'),v.title);
+  setText(q('duration'),durText(v.duration));
+  setText(q('published'),fmtDate(v.publishedAt));
+  setBadge(q('badge'),v.status);
+  const prog=q('prog');
+  if(prog){
+    if(v.status==='downloading'){
+      setText(prog,(v.dlBytes>0?fmtB(v.dlBytes):'загрузка')+(v.dlSpeed>0?' · '+(v.dlSpeed/1e6).toFixed(1)+' МБ/с':''));
+      prog.style.display='';
+    }else{
+      if(prog.style.display!=='none')prog.style.display='none';
+      if(prog.textContent)prog.textContent='';
+    }
+  }
+  const s=srv(v.serverId);const serverEl=q('server');
+  if(serverEl){
+    const sig=s?s.id+'|'+s.label:'none';
+    if(serverEl.dataset.sig!==sig){serverEl.dataset.sig=sig;serverEl.innerHTML=s?srvTag(s):'—'}
+  }
+  setText(q('size'),v.status==='downloading'&&v.dlBytes>0?'≈'+fmtB(v.dlBytes):sizeText(v.size));
+  const act=q('actions');
+  if(act){
+    const sig=(v.status==='found'||v.status==='error'?'dl':'')+'|'+(v.status==='done'?'play':'');
+    if(act.dataset.sig!==sig){
+      act.dataset.sig=sig;
+      act.innerHTML=(v.status==='found'||v.status==='error'?'<button class="ibtn" data-action="v-download" data-id="'+v.id+'" title="Скачать">'+icon('download',14)+'</button>':'')+
+       (v.status==='done'?'<button class="ibtn" data-action="v-play" data-id="'+v.id+'" title="Открыть в галерее">'+icon('play',14)+'</button>':'')+
+       '<button class="ibtn danger" data-action="v-del" data-id="'+v.id+'" title="Удалить">'+icon('trash',14)+'</button>';
+    }
+  }
+}
 Pages.videos={
 render(el){el.innerHTML='<div class="toolbar reveal">'+
   '<div class="search grow">'+icon('search',15)+'<input data-input="v-q" placeholder="Поиск по названию или Kinescope ID…" value="'+esc(state.ui.vQuery)+'"></div>'+
-  '<select data-change="v-status" style="width:160px">'+[['all','Все статусы'],['found','Найдено'],['downloading','Качается'],['done','Готово'],['error','Ошибка']].map(o=>'<option value="'+o[0]+'"'+(state.ui.vStatus===o[0]?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+
+  '<select data-change="v-status" style="width:160px">'+[['all','Все статусы'],['found','Найдено'],['downloading','Качается'],['done','Готово'],['missing','Нет в источнике'],['error','Ошибка']].map(o=>'<option value="'+o[0]+'"'+(state.ui.vStatus===o[0]?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'+
   '<select data-change="v-server" style="width:150px"><option value="all">Все серверы</option>'+state.servers.map(s=>'<option value="'+s.id+'"'+(state.ui.vServer===s.id?' selected':'')+'>'+s.label+'</option>').join('')+'</select>'+
   '<button class="btn" data-action="view-save">'+icon('save',14)+' Сохранить вид</button></div>'+
   '<div class="chips reveal" style="--d:.06s;margin-bottom:14px" id="views-row"></div>'+
@@ -695,7 +1181,7 @@ render(el){el.innerHTML='<div class="toolbar reveal">'+
    '<th class="sortable" data-action="v-sort" data-key="kid">ID '+this.arrow('kid')+'</th>'+
    '<th class="sortable" data-action="v-sort" data-key="title">Название '+this.arrow('title')+'</th>'+
    '<th class="sortable" data-action="v-sort" data-key="duration">Длительность '+this.arrow('duration')+'</th>'+
-   '<th class="sortable" data-action="v-sort" data-key="published">Публикация '+this.arrow('published')+'</th>'+
+   '<th class="sortable" data-action="v-sort" data-key="published">Добавлено '+this.arrow('published')+'</th>'+
    '<th>Статус</th><th>Сервер</th>'+
    '<th class="sortable" data-action="v-sort" data-key="size">Размер '+this.arrow('size')+'</th><th style="width:110px"></th></tr></thead>'+
    '<tbody id="v-tbody"></tbody></table></div><div class="pager" id="v-pager"></div>';
@@ -713,46 +1199,84 @@ filtered(){let vs=[...state.videos];const u=state.ui;
 update(){const tb=$('#v-tbody');if(!tb)return;const vs=this.filtered();const u=state.ui;
   const pages=Math.max(1,Math.ceil(vs.length/V_PER));u.vPage=clamp(u.vPage,1,pages);
   const slice=vs.slice((u.vPage-1)*V_PER,u.vPage*V_PER);
-  const sig=[vs.length,pages,u.vPage,[...u.vSel].sort().join(','),state.views.map(v=>v.id+v.name).join(','),slice.map(v=>[v.id,v.status,v.size,v.serverId,v.duration,v.publishedAt,v.title].join(':')).join('|')].join(';');
-  if(sig===this._sig&&tb.childElementCount)return;this._sig=sig;
-  tb.innerHTML=slice.length?slice.map(v=>{const s=srv(v.serverId);const sel=u.vSel.has(v.id);
-   return'<tr data-action="v-open" data-id="'+v.id+'" class="'+(sel?'sel':'')+'">'+
-   '<td><input type="checkbox" data-change="v-check" data-id="'+v.id+'"'+(sel?' checked':'')+' aria-label="Выбрать"></td>'+
-   '<td class="mono" style="color:var(--cyan)">'+v.kid+'</td>'+
-   '<td style="max-width:340px"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500">'+esc(v.title)+'</div></td>'+
-   '<td class="mono mut">'+fmtDur(v.duration)+'</td><td class="mono mut">'+fmtDate(v.publishedAt)+'</td>'+
-   '<td>'+badge(v.status)+'</td><td class="mono mut">'+(s?s.flag+' '+s.label:'—')+'</td><td class="mono mut">'+fmtB(v.size)+'</td>'+
-   '<td><div style="display:flex;gap:5px;justify-content:flex-end">'+
-   (v.status==='found'||v.status==='error'?'<button class="ibtn" data-action="v-download" data-id="'+v.id+'" title="Скачать">'+icon('download',14)+'</button>':'')+
-   (v.status==='done'?'<button class="ibtn" data-action="v-play" data-id="'+v.id+'" title="Открыть в галерее">'+icon('play',14)+'</button>':'')+
-   '<button class="ibtn danger" data-action="v-del" data-id="'+v.id+'" title="Удалить">'+icon('trash',14)+'</button></div></td></tr>'}).join(''):
-   '<tr><td colspan="9"><div class="empty">'+icon('db',30)+'<h3>Ничего не найдено</h3><p>Измените фильтры или запустите парсинг диапазона.</p></div></td></tr>';
+  const rows=tb._rows||(tb._rows=new Map());
+  const ids=new Set(slice.map(v=>v.id));
+  for(const [id,row] of rows){if(!ids.has(id)){row.remove();rows.delete(id)}}
+  if(!slice.length){
+    for(const row of rows.values())row.remove();rows.clear();
+    if(!tb.querySelector(':scope > tr.keyed-empty'))tb.innerHTML='<tr class="keyed-empty"><td colspan="9"><div class="empty">'+icon('db',30)+'<h3>Ничего не найдено</h3><p>Измените фильтры или запустите парсинг диапазона.</p></div></td></tr>';
+  }else{
+    const empty=tb.querySelector(':scope > tr.keyed-empty');if(empty)empty.remove();
+    slice.forEach((v,i)=>{
+      let row=rows.get(v.id);
+      if(!row){const tmp=document.createElement('tbody');tmp.innerHTML=videoRowHtml(v);row=tmp.firstElementChild;rows.set(v.id,row)}
+      patchVideoRow(row,v,u.vSel.has(v.id));
+      if(tb.children[i]!==row)tb.insertBefore(row,tb.children[i]||null);
+    });
+  }
   const all=$('#v-all');if(all){const ids=slice.map(v=>v.id);const n=ids.filter(id=>u.vSel.has(id)).length;all.checked=n>0&&n===ids.length;all.indeterminate=n>0&&n<ids.length}
-  $('#v-pager').innerHTML='<span>'+fmtN(vs.length)+' записей · стр. '+u.vPage+'/'+pages+'</span><button class="ibtn" data-action="v-prev"'+(u.vPage<=1?' disabled':'')+'>'+icon('chevL',15)+'</button><button class="ibtn" data-action="v-next"'+(u.vPage>=pages?' disabled':'')+'>'+icon('chevR',15)+'</button>';
-  const n=u.vSel.size;$('#v-bulk').innerHTML=n?'<div class="bulkbar">'+icon('check',15)+' Выбрано: <b>'+n+'</b><div class="grow"></div><button class="btn sm pri" data-action="bulk-v-download">'+icon('download',13)+' Скачать выбранные</button><button class="btn sm danger" data-action="bulk-v-del">'+icon('trash',13)+' Удалить</button><button class="ibtn" data-action="bulk-v-clear">'+icon('x',14)+'</button></div>':'';
-  $('#views-row').innerHTML='<span class="dim mono" style="font-size:10.5px;align-self:center">'+icon('filter',12)+' ВИДЫ:</span>'+
+  setHTML($('#v-pager'),'<span>'+fmtN(vs.length)+' записей · стр. '+u.vPage+'/'+pages+'</span><button class="ibtn" data-action="v-prev"'+(u.vPage<=1?' disabled':'')+'>'+icon('chevL',15)+'</button><button class="ibtn" data-action="v-next"'+(u.vPage>=pages?' disabled':'')+'>'+icon('chevR',15)+'</button>');
+  const n=u.vSel.size;setHTML($('#v-bulk'),n?'<div class="bulkbar">'+icon('check',15)+' Выбрано: <b>'+n+'</b><div class="grow"></div><button class="btn sm pri" data-action="bulk-v-download">'+icon('download',13)+' Скачать выбранные</button><button class="btn sm danger" data-action="bulk-v-del">'+icon('trash',13)+' Удалить</button><button class="ibtn" data-action="bulk-v-clear">'+icon('x',14)+'</button></div>':'');
+  setHTML($('#views-row'),'<span class="dim mono" style="font-size:10.5px;align-self:center">'+icon('filter',12)+' ВИДЫ:</span>'+
    state.views.map(v=>'<span class="chip" data-action="view-apply" data-id="'+v.id+'">'+esc(v.name)+'<button class="x" data-action="view-del" data-id="'+v.id+'" title="Удалить вид">×</button></span>').join('')+
-   (state.views.length?'':'<span class="dim" style="font-size:12px">сохранённых видов пока нет</span>')},
+   (state.views.length?'':'<span class="dim" style="font-size:12px">сохранённых видов пока нет</span>'));
+},
 };
 /* ================= PAGE: gallery ================= */
-Pages.gallery={_sig:'',
+function galleryThumb(v){
+  return posterImg(v)+(v.duration>0?'<span class="dur">'+fmtDur(v.duration)+'</span>':'')+'<span class="playov"><span>'+icon('play',20)+'</span></span>';
+}
+function galleryCardHtml(v,i){
+  return '<div class="card gcard reveal" style="--d:'+Math.min(i*.03,.4)+'s" data-action="g-open" data-id="'+v.id+'">'+
+   '<div class="thumb" data-f="thumb">'+galleryThumb(v)+'</div>'+
+   '<div class="inf"><b data-f="title"></b><div class="m"><span style="color:var(--cyan)" data-f="kid"></span><span data-f="server"></span><span style="margin-left:auto" data-f="size"></span></div></div></div>';
+}
+function patchGalleryCard(card,v){
+  const q=f=>card.querySelector('[data-f="'+f+'"]');
+  setText(q('title'),v.title);
+  setText(q('kid'),String(v.kid));
+  setText(q('size'),sizeText(v.size));
+  const s=srv(v.serverId);const serverEl=q('server');
+  if(serverEl){
+    const sig=s?s.id+'|'+s.label:'none';
+    if(serverEl.dataset.sig!==sig){serverEl.dataset.sig=sig;serverEl.innerHTML=s?srvTag(s):'—'}
+  }
+  const thumb=q('thumb');
+  if(thumb){
+    const sig=(v.thumb||'')+'|'+(v.duration||0);
+    if(thumb.dataset.sig!==sig){thumb.dataset.sig=sig;thumb.innerHTML=galleryThumb(v)}
+  }
+}
+Pages.gallery={
 render(el){el.innerHTML='<div class="toolbar reveal"><div class="grow mut" style="font-size:13px" id="g-count"></div>'+
   '<div class="search" style="width:260px">'+icon('search',15)+'<input data-input="g-q" placeholder="Поиск в галерее…" value="'+esc(state.ui.gQuery)+'"></div>'+
   '<select data-change="g-sort" style="width:190px"><option value="new"'+(state.ui.gSort==='new'?' selected':'')+'>Сначала новые</option><option value="old"'+(state.ui.gSort==='old'?' selected':'')+'>Сначала старые</option><option value="long"'+(state.ui.gSort==='long'?' selected':'')+'>По длительности ↓</option><option value="size"'+(state.ui.gSort==='size'?' selected':'')+'>По размеру ↓</option></select></div>'+
-  '<div class="g-grid" id="g-grid"></div>';this._sig='';this.update()},
+  '<div class="g-grid" id="g-grid"></div>';this.update()},
 list(){let vs=state.videos.filter(v=>v.status==='done');
   if(state.ui.gQuery){const q=state.ui.gQuery.toLowerCase();vs=vs.filter(v=>v.title.toLowerCase().includes(q)||String(v.kid).includes(q))}
-  const s=state.ui.gSort;vs.sort((a,b)=>s==='old'?(a.finishedAt||0)-(b.finishedAt||0):s==='long'?b.duration-a.duration:s==='size'?b.size-a.size:(b.finishedAt||0)-(a.finishedAt||0));return vs},
+  const s=state.ui.gSort;vs.sort((a,b)=>s==='old'?(a.finishedAt||0)-(b.finishedAt||0):s==='long'?(b.duration||0)-(a.duration||0):s==='size'?b.size-a.size:(b.finishedAt||0)-(a.finishedAt||0));return vs},
 update(){const vs=this.list();const grid=$('#g-grid');if(!grid)return;
-  $('#g-count').innerHTML=icon('film',15)+' <b style="color:var(--ink)">'+vs.length+'</b> видео · файлы хранятся на серверах-агентах, стриминг через nginx (Range)';
-  const sig=vs.map(v=>v.id+':'+v.size+':'+v.serverId+':'+v.title).join('|');
-  if(sig===this._sig&&grid.childElementCount)return;this._sig=sig;
-  grid.innerHTML=vs.length?vs.map((v,i)=>{const s=srv(v.serverId);
-   return'<div class="card gcard reveal" style="--d:'+Math.min(i*.03,.4)+'s" data-action="g-open" data-id="'+v.id+'">'+
-   '<div class="thumb">'+posterImg(v)+'<span class="dur">'+fmtDur(v.duration)+'</span><span class="playov"><span>'+icon('play',20)+'</span></span></div>'+
-   '<div class="inf"><b>'+esc(v.title)+'</b><div class="m"><span style="color:var(--cyan)">'+v.kid+'</span><span>'+(s?s.flag+' '+s.label:'—')+'</span><span style="margin-left:auto">'+fmtB(v.size)+'</span></div></div></div>'}).join(''):
-   '<div class="card empty" style="grid-column:1/-1">'+icon('film',36)+'<h3>Галерея пуста</h3><p>Скачайте видео из базы — они появятся здесь автоматически.</p><br><button class="btn pri" data-action="new-task">'+icon('plus',15)+' Создать задачу скачивания</button></div>';
-grid}
+  setHTML($('#g-count'),icon('film',15)+' <b style="color:var(--ink)">'+vs.length+'</b> видео · файлы хранятся на серверах-агентах, стриминг через nginx (Range)');
+  const rows=grid._rows||(grid._rows=new Map());
+  const ids=new Set(vs.map(v=>v.id));
+  for(const [id,node] of rows){if(!ids.has(id)){node.remove();rows.delete(id)}}
+  if(!vs.length){
+    for(const node of rows.values())node.remove();rows.clear();
+    const html='<div class="card empty keyed-empty" style="grid-column:1/-1">'+icon('film',36)+'<h3>Галерея пуста</h3><p>'+(state.videos.length?'Видео найдены, но ещё не скачаны. Прогресс — на странице задач.':'Скачайте видео из базы — они появятся здесь автоматически.')+'</p><br>'+
+     (state.videos.length?'<button class="btn pri" data-action="g-go-db">'+icon('db',15)+' Открыть базу видео</button>':'<button class="btn pri" data-action="new-task">'+icon('plus',15)+' Создать задачу парсинга</button>')+'</div>';
+    if(grid._emptySig!==html){grid._emptySig=html;grid.innerHTML=html}
+  }else{
+    grid._emptySig='';
+    const empty=grid.querySelector(':scope > .keyed-empty');if(empty)empty.remove();
+    vs.forEach((v,i)=>{
+      let node=rows.get(v.id);
+      if(!node){const tmp=document.createElement('div');tmp.innerHTML=galleryCardHtml(v,i);node=tmp.firstElementChild;rows.set(v.id,node)}
+      patchGalleryCard(node,v);
+      if(grid.children[i]!==node)grid.insertBefore(node,grid.children[i]||null);
+    });
+  }
+  if(grid._rows)grid._rows=rows;
+}
 };
 /* ================= drawer ================= */
 let drawerState=null,drawerSig='';
@@ -768,7 +1292,7 @@ function drawerTick(){if(!drawerState)return;const{kind,id}=drawerState;const h=
   if(sig&&sig===drawerSig)return;drawerSig=sig;
   if(kind==='server'){const s=srv(id);
     h.innerHTML=badge(s.status)+'<h3>'+esc(s.label)+'</h3><button class="ibtn" data-action="drawer-close">'+icon('x',16)+'</button>';
-    b.innerHTML='<div class="mono dim" style="font-size:12px">'+esc(s.user)+'@'+esc(s.host)+':'+s.port+' · '+s.flag+' '+s.region+'</div>'+
+    b.innerHTML='<div class="mono dim" style="font-size:12px">'+esc(s.user)+'@'+esc(s.host)+':'+s.port+' · '+s.region+'</div>'+
      (serverAlerts(s).length?'<div class="srv-alert" style="margin-top:12px">'+icon('alert',13)+' '+serverAlerts(s).map(esc).join(' · ')+'</div>':'')+
      '<div class="sec-t">Нагрузка</div>'+loadRows(s)+
      '<dl class="kv"><dt>Потоки</dt><dd>'+s.cpu+'</dd>'+
@@ -785,12 +1309,13 @@ function drawerTick(){if(!drawerState)return;const{kind,id}=drawerState;const h=
      '<dl class="kv"><dt>Параметры</dt><dd class="mono">'+(t.type==='parse'?fmtN(t.params.from)+' → '+fmtN(t.params.to):t.total+' файлов')+'</dd>'+
      '<dt>Стратегия</dt><dd>'+t.params.strategy+'</dd><dt>Создана</dt><dd>'+fmtDate(t.createdAt)+' '+fmtTime(t.createdAt)+'</dd>'+
      (t.finishedAt?'<dt>Завершена</dt><dd>'+fmtTime(t.finishedAt)+'</dd>':'')+'</dl>'+
-     (t.items&&t.items.length?'<div class="sec-t">Файлы ('+t.done+'/'+t.total+')</div><div class="tlog">'+t.items.map(it=>{const v=vid(it.videoId);if(!v)return'';
-       const p=it.status==='done'?100:(v.size?it.bytes/v.size*100:0);
-       return'<div>'+(it.status==='done'?'<span class="ok">✓</span>':it.status==='active'?'↓':'·')+' '+v.kid+' '+esc(v.title.slice(0,34))+' <span class="t-dim">'+Math.round(p)+'% '+(srv(it.serverId)?srv(it.serverId).label:'')+'</span></div>'}).join('')+'</div>':'')+
+     (t.items&&t.items.length?'<div class="sec-t">Файлы ('+t.done+' / '+t.total+')</div><div class="tlog">'+t.items.map(it=>{const v=vid(it.videoId);if(!v)return'';
+       const p=it.status==='done'||it.status==='missing'?100:(v.size?it.bytes/v.size*100:0);
+       const mark=it.status==='done'?'<span class="ok">✓</span>':it.status==='missing'?'<span class="t-dim">—</span>':it.status==='downloading'?'<span class="t-cy">↓</span>':'·';
+       return'<div>'+mark+' '+v.kid+' '+esc(v.title.slice(0,34))+' <span class="t-dim">'+(it.status==='downloading'?'качается':Math.round(p)+'%')+' '+(srv(it.serverId)?srv(it.serverId).label:'')+'</span></div>'}).join('')+'</div>':'')+
      '<div class="sec-t">Журнал</div><div class="tlog" id="dw-log">'+t.log.map(l=>'<div class="'+(l.startsWith('✓')||l.startsWith('[ok]')?'ok':'')+'">'+esc(l)+'</div>').join('')+'</div>';
     const lg=$('#dw-log');if(lg)lg.scrollTop=lg.scrollHeight;
-    f.innerHTML=(t.status==='queued'||t.status==='paused'?'<button class="btn pri" data-action="task-start" data-id="'+t.id+'">'+icon('play',14)+' Запустить</button>':'')+
+    f.innerHTML=((t.status==='paused'||(t.status==='queued'&&t.rawStatus==='created'))?'<button class="btn pri" data-action="task-start" data-id="'+t.id+'">'+icon('play',14)+' Запустить</button>':'')+
      (t.status==='running'?'<button class="btn" data-action="task-pause" data-id="'+t.id+'">'+icon('pause',14)+' Пауза</button><button class="btn danger" data-action="task-stop" data-id="'+t.id+'">'+icon('stop',13)+' Стоп</button>':'')+
      (['done','stopped','failed'].includes(t.status)?'<button class="btn" data-action="task-repeat" data-id="'+t.id+'">'+icon('refresh',14)+' Повторить</button>':'')+
      '<button class="btn danger" data-action="task-del" data-id="'+t.id+'">'+icon('trash',14)+' Удалить</button>';
@@ -800,8 +1325,8 @@ function drawerTick(){if(!drawerState)return;const{kind,id}=drawerState;const h=
      (v.status!=='done'?'<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">'+badge(v.status)+'</div>':'')+'</div>'+
      '<h3 style="margin:14px 0 4px;font-size:15px;line-height:1.4">'+esc(v.title)+'</h3>'+
      '<dl class="kv"><dt>Kinescope ID</dt><dd class="mono" style="color:var(--cyan)">'+v.kid+'</dd>'+
-     '<dt>Длительность</dt><dd class="mono">'+fmtDur(v.duration)+'</dd><dt>Публикация</dt><dd>'+fmtDate(v.publishedAt)+'</dd>'+
-     '<dt>Размер</dt><dd>'+fmtB(v.size)+'</dd><dt>Сервер</dt><dd>'+(s?s.flag+' '+s.label+' ('+s.host+')':'— не скачано')+'</dd>'+
+     '<dt>Длительность</dt><dd class="mono">'+durText(v.duration)+'</dd><dt>Добавлено</dt><dd>'+fmtDate(v.publishedAt)+'</dd>'+
+     '<dt>Размер</dt><dd>'+sizeText(v.size)+'</dd><dt>Сервер</dt><dd>'+(s?srvTag(s)+' ('+esc(s.host)+')':'— не скачано')+'</dd>'+
      (v.path?'<dt>Путь</dt><dd class="mono" style="font-size:11.5px">'+esc(v.path)+'</dd>':'')+
      '<dt>В базе с</dt><dd>'+fmtDate(v.addedAt)+'</dd></dl>';
     f.innerHTML=(v.status==='found'||v.status==='error'?'<button class="btn pri" data-action="v-download" data-id="'+v.id+'">'+icon('download',14)+' Скачать</button>':'')+
@@ -837,7 +1362,7 @@ function openServerModal(){let auth='pass';
       closeModal();toast('Подключение к '+host+'…',{type:'info'});
       const r=await request('/workers/register',{method:'POST',body:JSON.stringify(payload)});
       if(r===null)return;
-      await reload();go('servers');toast('Сервер '+payload.name+' добавлен в пул',{type:'success'});Sound.online()}})}
+      await reload();toast('Сервер '+payload.name+' добавлен в пул',{type:'success'});Sound.online()}})}
 
 let taskModalType=null;
 function openTaskModal(type,videoIds){taskModalType=type||null;const found=state.videos.filter(v=>v.status==='found');
@@ -885,8 +1410,8 @@ function openTaskModal(type,videoIds){taskModalType=type||null;const found=state
           global_rate_limit_rps:Math.max(0,+fd.get('rate')||0),time_limit_seconds:Math.max(0,+fd.get('time_limit')||0),
           max_identifiers:Math.max(0,+fd.get('max_ids')||0)};
         const r=await request('/jobs',{method:'POST',body:JSON.stringify(cfg)});
-if(r===null)return;closeModal();await loadCoreData();softRefresh();go('tasks');
-        toast('Задача создана и поставлена в очередь',{type:'success'});Sound.tick()}
+if(r===null)return;closeModal();await loadCoreData();Pages.tasks._sig='';softRefresh();
+        toast('Задача создана и запущена',{type:'success'});Sound.tick()}
       else{let ids=videoIds||found.map(v=>v.id);if(!videoIds&&fd.get('src')==='limit')ids=ids.slice(0,clamp(+fd.get('limit')||10,1,500));
         ids=ids.filter(id=>{const v=vid(id);return v&&(v.status==='found'||v.status==='error')});
         if(!ids.length){toast('Нет видео со статусом «найдено» для скачивания',{type:'error'});Sound.error();return}
@@ -895,7 +1420,7 @@ if(r===null)return;closeModal();await loadCoreData();softRefresh();go('tasks');
           return{video_id:v.nid,status:'pending',bytes:0,speed:0,server_id:srvID||0}});
         const cfg={name:'download-'+ids.length+'-'+Date.now(),range:{from:0,to:0},type:'download',strategy,workers:target?[target.nid]:[],priority,items};
         const r=await request('/jobs',{method:'POST',body:JSON.stringify(cfg)});
-        if(r===null)return;state.ui.vSel.clear();closeModal();if(r&&r.id){mergeJob(r);rebuildCore()}await loadCoreData();softRefresh();go('tasks');
+        if(r===null)return;state.ui.vSel.clear();closeModal();if(r&&r.id){mergeJob(r);rebuildCore()}await loadCoreData();Pages.tasks._sig='';softRefresh();
         toast('Задача скачивания создана: '+ids.length+' файлов',{type:'success'});Sound.tick()}}};
   openModal(body(),mount,true)}
 function openViewModal(){openModal('<h3>Сохранить вид</h3><p class="msub">Текущие фильтры и сортировка таблицы видео.</p>'+
@@ -914,14 +1439,27 @@ function openLightbox(videoId,list){LB.list=list&&list.length?list:Pages.gallery
    '<div class="lb-screen"><button class="lb-nav prev" data-action="lb-prev" aria-label="Предыдущее">'+icon('chevL',22)+'</button><div class="lb-player"><video id="lb-video" playsinline preload="metadata"></video><div class="lb-msg" id="lb-msg">Загрузка видео…</div></div><button class="lb-nav next" data-action="lb-next" aria-label="Следующее">'+icon('chevR',22)+'</button></div>'+
    '<div class="lb-controls"><button class="ibtn" data-action="lb-play" id="lb-play" style="border-color:var(--cyan);color:var(--cyan)">'+icon('pause',16)+'</button>'+
    '<span class="lb-time" id="lb-cur">0:00</span><input type="range" id="lb-seek" data-input="seek" min="0" max="100" step="0.1" value="0" aria-label="Перемотка"><span class="lb-time" id="lb-dur"></span>'+
+   '<button class="ibtn" data-action="lb-mute" id="lb-mute" title="Выключить звук">'+icon('sound',15)+'</button>'+
+   '<input type="range" id="lb-vol" data-input="volume" class="lb-vol" min="0" max="1" step="0.01" value="1" aria-label="Громкость">'+
    '<span class="lb-time dim" id="lb-pos"></span></div></div>'+
    '<div class="lb-info" id="lb-info"></div></div><div class="lb-film" id="lb-film"></div></div>';
   lbInfo();lbFilm();lbLoad()}
 function lbVideo(){return vid(LB.list[LB.idx])}
+function syncLbMute(){const el=$('#lb-video'),b=$('#lb-mute');if(!el||!b)return;
+  const off=el.muted||el.volume===0;b.innerHTML=icon(off?'mute':'sound',15);b.title=off?'Включить звук':'Выключить звук'}
+function lbTogglePlay(){
+  const el=$('#lb-video');if(!el)return;
+  if(el.paused){const play=el.play();if(play&&play.catch)play.catch(()=>{})}else el.pause();
+}
 function lbLoad(){
   const v=lbVideo();const el=$('#lb-video');const msg=$('#lb-msg');
   if(!v||!el)return;
   const ticket=++LB.req;LB.url='';el.pause();el.removeAttribute('src');el.load();
+  el.onclick=lbTogglePlay;
+  const rawVol=localStorage.getItem('kfarm.volume');
+  const stored=rawVol===null?1:Number(rawVol);
+  el.volume=stored>=0&&stored<=1?stored:1;el.muted=localStorage.getItem('kfarm.muted')==='1';
+  const vol=$('#lb-vol');if(vol)vol.value=el.volume;syncLbMute();
   if(msg)msg.textContent='Загрузка видео…';
   if(v.status!=='done'){if(msg)msg.textContent=v.status==='downloading'?'Видео ещё скачивается':'Видео не загружено на сервер';return}
   el.onloadedmetadata=()=>{if(msg)msg.textContent='';const seek=$('#lb-seek');if(seek&&isFinite(el.duration))seek.max=el.duration;
@@ -930,6 +1468,7 @@ function lbLoad(){
     const seek=$('#lb-seek');if(seek&&!LB.scrubbing)seek.value=LB.t};
   el.onplay=()=>{const b=$('#lb-play');if(b)b.innerHTML=icon('pause',16)};
   el.onpause=()=>{const b=$('#lb-play');if(b)b.innerHTML=icon('play',16)};
+  el.onvolumechange=syncLbMute;
   el.onended=()=>lbGo(1);
   el.onerror=()=>{if(msg&&LB.url)msg.textContent='Не удалось загрузить видеопоток'};
   request('/service/video/'+v.nid).then(r=>{
@@ -939,19 +1478,20 @@ function lbLoad(){
     if(msg)msg.textContent='';el.src=LB.url;const play=el.play();if(play&&play.catch)play.catch(()=>{})})}
 function lbInfo(){const v=lbVideo();if(!v)return;const s=srv(v.serverId);
   $('#lb-info').innerHTML='<div class="mono" style="color:var(--cyan);font-size:12px;margin-bottom:6px">KINESCOPE · '+v.kid+'</div><h2>'+esc(v.title)+'</h2>'+badge(v.status)+
-   '<dl class="kv"><dt>Длительность</dt><dd class="mono">'+fmtDur(v.duration)+'</dd><dt>Публикация</dt><dd>'+fmtDate(v.publishedAt)+'</dd>'+
-   '<dt>Размер</dt><dd>'+fmtB(v.size)+'</dd><dt>Сервер</dt><dd>'+(s?s.flag+' '+s.label:'—')+'</dd>'+(v.path?'<dt>Путь</dt><dd class="mono" style="font-size:11px">'+esc(v.path)+'</dd>':'')+'</dl>'+
+   '<dl class="kv"><dt>Длительность</dt><dd class="mono">'+durText(v.duration)+'</dd><dt>Добавлено</dt><dd>'+fmtDate(v.publishedAt)+'</dd>'+
+   '<dt>Размер</dt><dd>'+sizeText(v.size)+'</dd><dt>Сервер</dt><dd>'+(s?srvTag(s):'—')+'</dd>'+(v.path?'<dt>Путь</dt><dd class="mono" style="font-size:11px">'+esc(v.path)+'</dd>':'')+'</dl>'+
    '<div style="display:flex;flex-direction:column;gap:8px;margin-top:16px">'+
    '<button class="btn" data-action="lb-poster">'+icon('image',14)+' Скачать постер (PNG)</button>'+
    '<button class="btn" data-action="lb-copy">'+icon('copy',14)+' Копировать метаданные</button>'+
    '<button class="btn" data-action="lb-in-db">'+icon('db',14)+' Показать в базе</button></div>'+
    '<div class="dim" style="font-size:11px;margin-top:16px">← → — листать · Space — пауза · Esc — закрыть</div>';
-  $('#lb-dur').textContent=fmtDur(v.duration);$('#lb-pos').textContent=(LB.idx+1)+' / '+LB.list.length;
-  const seek=$('#lb-seek');seek.max=v.duration}
+  $('#lb-dur').textContent=durText(v.duration);$('#lb-pos').textContent=(LB.idx+1)+' / '+LB.list.length;
+  const seek=$('#lb-seek');seek.max=v.duration||0}
 function lbFilm(){const film=$('#lb-film');film.innerHTML=LB.list.map((id,i)=>{const v=vid(id);if(!v)return'';
-  return'<div class="fitem'+(i===LB.idx?' on':'')+'" data-action="lb-jump" data-idx="'+i+'">'+posterImg(v)+'<span class="fd">'+fmtDur(v.duration)+'</span></div>'}).join('');
+  return'<div class="fitem'+(i===LB.idx?' on':'')+'" data-action="lb-jump" data-idx="'+i+'">'+posterImg(v)+(v.duration>0?'<span class="fd">'+fmtDur(v.duration)+'</span>':'')+'</div>'}).join('');
   const on=$('.fitem.on');if(on)on.scrollIntoView({inline:'center',block:'nearest',behavior:'smooth'})}
-function lbGo(d){LB.idx=(LB.idx+d+LB.list.length)%LB.list.length;LB.t=0;lbInfo();lbFilm();lbLoad();Sound.tick()}
+function lbSelect(idx){if(!LB.list.length)return;LB.idx=((idx%LB.list.length)+LB.list.length)%LB.list.length;LB.t=0;lbInfo();lbFilm();lbLoad()}
+function lbGo(d){lbSelect(LB.idx+d);Sound.tick()}
 function lbClose(){LB.open=false;LB.req++;const el=$('#lb-video');if(el){el.pause();el.removeAttribute('src');el.load()}$('#lb-root').innerHTML=''}
 /* ================= actions ================= */
 function copyText(txt,msg){const done=()=>toast(msg||'Скопировано в буфер обмена',{type:'success'});
@@ -983,17 +1523,43 @@ const Actions={
 'mon-pause':()=>{state.ui.chartsPaused=!state.ui.chartsPaused;state.ui.pausedAt=Date.now();refresh()},
 'term-clear':()=>{if(Term._clear)Term._clear()},
 't-filter':d=>{state.ui.tFilter=d.id;refresh()},
+'t-dl-toggle':()=>{const has=state.tasks.filter(t=>t.type==='download');const current=state.ui.tDownloadsOpen===null?(has.length<=8):state.ui.tDownloadsOpen;state.ui.tDownloadsOpen=!current;Pages.tasks._sig='';Pages.tasks.update()},
+'t-dl-pause':async()=>{
+  const dls=state.tasks.filter(t=>t.type==='download'&&['running','queued'].includes(t.status));
+  if(!dls.length){toast('Нет активных автоскачиваний',{type:'info'});return}
+  const r=await request('/downloads/action',{method:'POST',body:JSON.stringify({action:'pause'})});
+  if(r===null)return;
+  await loadCoreData();softRefresh();
+  toast((r.count||0)?'Все загрузки приостановлены':'Нет активных автоскачиваний',{type:(r.count||0)?'warn':'info'})},
+'t-dl-resume':async()=>{
+  const dls=state.tasks.filter(t=>t.type==='download'&&t.status==='paused');
+  if(!dls.length){toast('Нет приостановленных загрузок',{type:'info'});return}
+  const r=await request('/downloads/action',{method:'POST',body:JSON.stringify({action:'resume'})});
+  if(r===null)return;
+  await loadCoreData();softRefresh();
+  toast((r.count||0)?'Загрузки продолжаются':'Нет приостановленных загрузок',{type:(r.count||0)?'success':'info'})},
+'t-dl-stop':async()=>{
+  const dls=state.tasks.filter(t=>t.type==='download'&&['running','queued','paused'].includes(t.status));
+  if(!dls.length){toast('Нет активных автоскачиваний',{type:'info'});return}
+  const r=await request('/downloads/action',{method:'POST',body:JSON.stringify({action:'stop'})});
+  if(r===null)return;
+  await loadCoreData();softRefresh();
+  toast((r.count||0)?'Автоскачивание остановлено':'Нет активных автоскачиваний',{type:(r.count||0)?'warn':'info'})},
 'task-open':d=>openDrawer('task',d.id),
 'task-start':async d=>{const t=task(d.id);if(!t)return;
   const path=t.status==='paused'?'/jobs/'+t.nid+'/resume':'/jobs/'+t.nid+'/start';
   const r=await request(path,{method:'POST'});if(r===null)return;
   toast(t.status==='paused'?'Задача продолжена':'Задача запущена',{type:'success'});Sound.tick();
-  await loadCoreData();softRefresh()},
+  await loadCoreData();Pages.tasks._sig='';softRefresh()},
 'task-pause':async d=>{const t=task(d.id);if(!t)return;
   const r=await request('/jobs/'+t.nid+'/pause',{method:'POST'});if(r===null)return;
-  toast('Задача на паузе',{type:'warn'});await loadCoreData();softRefresh()},
+  toast('Задача на паузе',{type:'warn'});await loadCoreData();Pages.tasks._sig='';softRefresh()},
 'task-stop':async d=>{const t=task(d.id);if(!t)return;
   const r=await request('/jobs/'+t.nid+'/stop',{method:'POST'});if(r===null)return;
+  t.status='stopped';t.active=0;t.speed=0;
+  t.items.forEach(it=>{if(!['done','missing','error'].includes(it.status))it.status='stopped'});
+  const raw=dataCache.jobs.find(j=>j.id===t.nid);if(raw){raw.status='stopped';raw.paused=true}
+  Pages.tasks._sig='';softRefresh();
   toast('Задача остановлена',{type:'warn'});await loadCoreData();softRefresh()},
 'task-repeat':async d=>{const t=task(d.id);if(!t||!t.raw)return;
   const cfg=JSON.parse(JSON.stringify(t.raw.config||{}));
@@ -1029,7 +1595,11 @@ const Actions={
 'v-del':async d=>{const v=vid(d.id);if(!v)return;
   if(!confirm('Удалить видео '+v.kid+' из базы?'))return;
   const r=await request('/service/video/'+v.nid,{method:'DELETE'});if(r===null&&api.lastError)return;
-  closeDrawer();state.ui.vSel.delete(d);await reload('Видео '+v.kid+' удалено из базы')},
+  closeDrawer();state.ui.vSel.delete(v.id);
+  // Drop the row immediately so the delete button cannot linger while the
+  // follow-up snapshot requests are in flight.
+  state.videos=state.videos.filter(x=>x.nid!==v.nid);rebuildCore();softRefresh();
+  await reload('Видео '+v.kid+' удалено из базы')},
 'bulk-v-download':()=>downloadVideo([...state.ui.vSel]),
 'bulk-v-del':async()=>{const ids=[...state.ui.vSel];const nids=ids.map(id=>vid(id)).filter(Boolean).map(v=>v.nid);
   if(!nids.length)return;if(!confirm('Удалить видео: '+nids.length+'?'))return;
@@ -1043,11 +1613,13 @@ const Actions={
   const r=await request('/views/'+v.nid,{method:'DELETE'});if(r===null&&api.lastError)return;
   await reload('Вид «'+v.name+'» удалён')},
 'g-open':d=>openLightbox(d.id,Pages.gallery.list().map(v=>v.id)),
+'g-go-db':()=>go('videos'),
 'lb-close':()=>lbClose(),
 'lb-prev':()=>lbGo(-1),
 'lb-next':()=>lbGo(1),
-'lb-jump':d=>{LB.idx=+d.idx;LB.t=0;lbInfo();lbFilm()},
-'lb-play':()=>{const el=$('#lb-video');if(!el)return;if(el.paused){const play=el.play();if(play&&play.catch)play.catch(()=>{})}else el.pause()},
+'lb-jump':d=>{lbSelect(+d.idx);Sound.tick()},
+'lb-play':()=>lbTogglePlay(),
+ 'lb-mute':()=>{const el=$('#lb-video');if(!el)return;el.muted=!el.muted;localStorage.setItem('kfarm.muted',el.muted?'1':'0');syncLbMute()},
 'lb-poster':()=>{const el=$('#lb-video');if(!el||!el.videoWidth){toast('Кадр ещё не готов',{type:'warn'});return}
   try{const c=document.createElement('canvas');c.width=el.videoWidth;c.height=el.videoHeight;c.getContext('2d').drawImage(el,0,0,c.width,c.height);
     const v=lbVideo();const a=document.createElement('a');a.href=c.toDataURL('image/png');a.download='kinescope-'+(v?v.kid:'frame')+'.png';a.click();
@@ -1077,7 +1649,11 @@ document.addEventListener('change',e=>{const el=e.target.closest('[data-change]'
   else if(k==='g-sort'){state.ui.gSort=el.value;Pages.gallery._sig='';Pages.gallery.update()}});
 let inputTm=null;
 document.addEventListener('input',e=>{const el=e.target.closest('[data-input]');if(!el)return;const k=el.dataset.input;
-  if(k==='seek'){const el=$('#lb-video');if(el&&isFinite(+el.value)){el.currentTime=+el.value;LB.t=+el.value}return}
+  if(k==='seek'){const v=$('#lb-video');const value=Number(el.value);
+    if(v&&isFinite(value)){const target=isFinite(v.duration)?Math.min(Math.max(0,value),v.duration):Math.max(0,value);
+      v.currentTime=target;LB.t=target;const cur=$('#lb-cur');if(cur)cur.textContent=fmtDur(target)}return}
+  if(k==='volume'){const v=$('#lb-video');if(v){v.volume=clamp(+el.value,0,1);v.muted=v.volume===0;
+    localStorage.setItem('kfarm.volume',String(v.volume));localStorage.setItem('kfarm.muted',v.muted?'1':'0');syncLbMute()}return}
   clearTimeout(inputTm);inputTm=setTimeout(()=>{
     if(k==='v-q'){state.ui.vQuery=el.value;state.ui.vPage=1;Pages.videos.update()}
     else if(k==='ev-q'){state.ui.ev.q=el.value;Pages.monitoring.loadEvents()}
@@ -1086,7 +1662,8 @@ document.addEventListener('input',e=>{const el=e.target.closest('[data-input]');
 document.addEventListener('pointerdown',e=>{if(e.target.id==='lb-seek')LB.scrubbing=true});
 document.addEventListener('pointerup',()=>LB.scrubbing=false);
 document.addEventListener('keydown',e=>{
-  if(LB.open){if(e.key==='Escape')lbClose();else if(e.key==='ArrowRight')lbGo(1);else if(e.key==='ArrowLeft')lbGo(-1);
+  if(LB.open){if(e.key==='Escape')lbClose();
+    else if(e.key==='ArrowRight'||e.key==='ArrowLeft'){if(e.target.id!=='lb-seek')lbGo(e.key==='ArrowRight'?1:-1)}
     else if(e.key===' '&&e.target.tagName!=='INPUT'){e.preventDefault();Actions['lb-play']()}return}
   if(e.key==='Escape'){if($('#modal-root').childElementCount)closeModal();else if(drawerState)closeDrawer();else{document.body.classList.remove('nav-open');const hb=$('.hamb');if(hb)hb.setAttribute('aria-expanded','false')}}});
 /* ================= init ================= */
@@ -1099,12 +1676,31 @@ function bindAuth(){
     const fd=new FormData(form);const err=$('#login-err');if(err){err.textContent='';err.style.display='none'}
     try{await login(String(fd.get('email')),String(fd.get('password')))}
     catch(ex){if(err){err.textContent=ex.message||'Не удалось войти';err.style.display='block'}}});
+  const reg=$('#register-form');if(reg)reg.addEventListener('submit',async e=>{e.preventDefault();
+    const fd=new FormData(reg);const err=$('#register-err');if(err){err.textContent='';err.style.display='none'}
+    const password=String(fd.get('password')),password2=String(fd.get('password2'));
+    try{
+      if(password!==password2)throw new Error('Пароли не совпадают');
+      await register(String(fd.get('username')).trim(),String(fd.get('email')).trim(),password);
+      reg.reset();toggleAuth(false)}
+    catch(ex){if(err){err.textContent=ex.message||'Не удалось зарегистрироваться';err.style.display='block'}}});
+  const toggle=$('#auth-toggle');if(toggle)toggle.addEventListener('click',()=>toggleAuth(reg&&reg.hidden));
   const out=$('#logout');if(out)out.addEventListener('click',()=>{stopPolling();Auth.clear();showAuth();closeDrawer();closeModal();lbClose();
     state.servers=[];state.videos=[];state.tasks=[];state.events=[];state.views=[];
+    serverIndex=new Map();videoIndex=new Map();taskIndex=new Map();
     if(page&&page.destroy)page.destroy();page=null;navSig='';$('#page').innerHTML=''})}
+function toggleAuth(showRegister){
+  const login=$('#login-form'),reg=$('#register-form'),toggle=$('#auth-toggle');
+  if(!login||!reg)return;
+  login.hidden=showRegister;reg.hidden=!showRegister;
+  if(toggle)toggle.textContent=showRegister?'Уже есть аккаунт? Войти':'Нет аккаунта? Зарегистрироваться';
+  const errs=$$('#auth-root .err');errs.forEach(el=>{el.textContent='';el.style.display='none'});
+  const first=showRegister?reg.querySelector('input'):login.querySelector('input');if(first)first.focus()
+}
 async function boot(){initChrome();bindAuth();
   if(!Auth.access||!Auth.claims()){showAuth();return}
   try{const claims=Auth.claims();await apiFetch('/users/'+claims.user_id)}catch(ex){if(ex.status===401)return}
   await bootData()}
 boot();
-(function loop(){if(page&&page.charts)page.charts.forEach(c=>c.draw(Date.now()));requestAnimationFrame(loop)})();
+let lastChartDraw=0;
+(function loop(now){const t=now||Date.now();if(!document.hidden&&page&&page.charts&&page.charts.length&&t-lastChartDraw>=250){lastChartDraw=t;page.charts.forEach(c=>c.draw(Date.now()))}requestAnimationFrame(loop)})(0);

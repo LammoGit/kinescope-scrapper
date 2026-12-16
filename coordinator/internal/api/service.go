@@ -89,6 +89,23 @@ func LoadServiceRouter(router gin.IRouter, app *app.App) {
 		})
 	})
 
+	// Redirect to the first-frame preview stored next to the video
+	router.GET("/video/:videoId/thumbnail", func(c *gin.Context) {
+		videoID, err := strconv.Atoi(c.Param("videoId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidVideoID)
+			return
+		}
+
+		link, err := app.Video.ThumbnailLink(c.Request.Context(), videoID)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		c.Redirect(http.StatusTemporaryRedirect, link)
+	})
+
 	router.GET("/video/:videoId/recommended", func(c *gin.Context) {
 		videoID, err := strconv.Atoi(c.Param("videoId"))
 		if err != nil {
@@ -130,6 +147,9 @@ func LoadServiceRouter(router gin.IRouter, app *app.App) {
 			utility.SendError(c, err)
 			return
 		}
+		if err := app.Job.RemoveVideoItems(c.Request.Context(), []int{videoID}); err != nil {
+			slog.Warn("Could not remove deleted video from download jobs", "videoID", videoID, "error", err)
+		}
 
 		slog.Info("Video deleted", "videoID", videoID)
 		c.Status(http.StatusNoContent)
@@ -148,6 +168,9 @@ func LoadServiceRouter(router gin.IRouter, app *app.App) {
 		if err := app.Video.DeleteVideos(c.Request.Context(), payload.IDs); err != nil {
 			utility.SendError(c, err)
 			return
+		}
+		if err := app.Job.RemoveVideoItems(c.Request.Context(), payload.IDs); err != nil {
+			slog.Warn("Could not remove deleted videos from download jobs", "count", len(payload.IDs), "error", err)
 		}
 
 		slog.Info("Videos deleted", "count", len(payload.IDs))

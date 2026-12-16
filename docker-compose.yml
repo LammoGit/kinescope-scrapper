@@ -42,6 +42,10 @@ services:
     environment:
       POSTGRES_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=disable"
       COORDINATOR_PUBLIC_URL: "${COORDINATOR_PUBLIC_URL:-https://${DOMAIN}:9000}"
+      KFARM_AGENT_COORDINATOR_URL: "${KFARM_AGENT_COORDINATOR_URL:-}"
+      KFARM_AGENT_S3_URL: "${KFARM_AGENT_S3_URL:-}"
+      KFARM_AGENT_HTTP_PROXY: "${KFARM_AGENT_HTTP_PROXY:-}"
+      KFARM_AGENT_NO_PROXY: "${KFARM_AGENT_NO_PROXY:-}"
       S3_SERVER_URL: "${S3_SERVER_URL:-https://${DOMAIN}:9000/s3}"
       KFARM_AGENT_SOURCE: "/opt/kfarm-agent/main.py"
       KFARM_CA_CERT: "/opt/kfarm-certs/cert.crt"

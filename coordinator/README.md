@@ -176,7 +176,7 @@ The coordinator frontend includes an "Add server" button that triggers Ansible-b
 1. Enter the host or IP, SSH port, login and password or private key
 2. Press "Add server"
 3. The backend runs `ansible-playbook` against the target host and:
-   - installs Python 3 and ffmpeg when missing
+   - installs Python 3 when missing and copies the minimal static ffmpeg bundled in the coordinator image (falling back to the distro package when the worker architecture differs)
    - copies the canonical `agent/main.py` to `/opt/kfarm/agent.py`
    - writes `/opt/kfarm/agent.env` with the coordinator URL, worker ID and signing seed
    - creates the storage directory and runs the systemd unit under the SSH login user instead of root

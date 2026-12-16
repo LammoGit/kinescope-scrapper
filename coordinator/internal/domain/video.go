@@ -12,7 +12,9 @@ type IVideoRepository interface {
 	GetVideos(ctx context.Context, limit, offset int) ([]Video, error)
 	GetVideoByID(ctx context.Context, id int) (Video, error)
 	GetVideosByJobID(ctx context.Context, jobID int) ([]Video, error)
+	GetVideoBySourceURL(ctx context.Context, sourceURL string) (Video, error)
 	GetVideosByQuery(ctx context.Context, query string, limit, offset int) ([]Video, error)
+	DetachVideosFromJob(ctx context.Context, jobID int) error
 	DeleteVideoByID(ctx context.Context, id int) error
 	DeleteVideosByIDs(ctx context.Context, ids []int) error
 }
@@ -36,6 +38,9 @@ type VideoStorageMetadata struct {
 	Checksum   string `json:"checksum" form:"checksum" binding:"required,sha256"`
 	ServerName string `json:"server_name" form:"server_name" binding:"required"`
 	LocalPath  string `json:"local_path" form:"local_path" binding:"required,path"`
+	// ThumbnailKey is the object key of the first-frame preview. It is empty
+	// for videos downloaded before thumbnails were introduced.
+	ThumbnailKey string `json:"thumbnail_key,omitempty"`
 }
 
 // Video is a downloaded video belonging to a job

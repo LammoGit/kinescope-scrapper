@@ -188,6 +188,27 @@ func LoadJobsRouter(router gin.IRouter, app *app.App) {
 	})
 }
 
+// LoadDownloadsRouter exposes bulk actions for the auto-download group.
+func LoadDownloadsRouter(router gin.IRouter, app *app.App) {
+	auth := router.Group("", bearerAuthMiddleware(app, domain.UserRoleOperator, domain.UserRoleAdministrator))
+
+	auth.POST("/action", func(c *gin.Context) {
+		var payload struct {
+			Action string `json:"action"`
+		}
+		if err := c.ShouldBindJSON(&payload); err != nil {
+			utility.SendBindingError(c, err)
+			return
+		}
+		count, err := app.Job.BulkDownloadAction(c.Request.Context(), payload.Action)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, map[string]int{"count": count})
+	})
+}
+
 // parseJobID parses the jobId path parameter, sending an error response when it isn't a valid integer
 func parseJobID(c *gin.Context) (int, bool) {
 	jobID, err := strconv.Atoi(c.Param("jobId"))

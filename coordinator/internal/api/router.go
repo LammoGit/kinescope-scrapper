@@ -9,6 +9,7 @@ import (
 // LoadRouter loads API routes into a given router
 func LoadRouter(router gin.IRouter, app *app.App) {
 	LoadJobsRouter(router.Group("/jobs"), app)
+	LoadDownloadsRouter(router.Group("/downloads"), app)
 	LoadWorkersRouter(router.Group("/workers"), app)
 	LoadSSHRouter(router.Group("/ssh"), app)
 	LoadStreamRouter(router.Group("/stream"), app)

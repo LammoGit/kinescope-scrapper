@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"time"
 )
 
 // ITelemetryRepository stores and aggregates worker telemetry snapshots
@@ -38,6 +39,9 @@ type Metrics struct {
 	RepeatedAttempts     int     `json:"repeated_attempts" form:"repeated_attempts" binding:"required,min=0"`           // Number of repeated attempts of the worker for this job
 	FinalErrors          int     `json:"final_errors" form:"final_errors" binding:"required,min=0"`                     // Number of final errors of the worker for this job
 	OldestInQueue        int     `json:"oldest_in_queue" form:"oldest_in_queue" binding:"required,min=0"`               // Age of the oldest download in the download queue of the worker
+	// UpdatedAt is the coordinator receipt time of the latest snapshot. It is
+	// assigned by the coordinator, not by the agent.
+	UpdatedAt time.Time `json:"updated_at,omitempty" form:"updated_at"`
 }
 
 // Clone creates a deep-copy of the calling Metrics
@@ -57,7 +61,11 @@ func AverageMetrics(metrics ...Metrics) (nm Metrics) {
 	nm.RangeID = metrics[0].RangeID
 	nm.JobID = metrics[0].JobID
 	nm.WorkerID = metrics[0].WorkerID
+	nm.UpdatedAt = metrics[0].UpdatedAt
 	for _, m := range metrics {
+		if m.UpdatedAt.After(nm.UpdatedAt) {
+			nm.UpdatedAt = m.UpdatedAt
+		}
 		if nm.RangeID != m.RangeID {
 			nm.RangeID = 0
 		}

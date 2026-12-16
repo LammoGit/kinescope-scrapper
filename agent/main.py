@@ -32,102 +32,12 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Minimal RFC 8032 Ed25519 implementation
-# ---------------------------------------------------------------------------
 
-P = 2**255 - 19
-L = 2**252 + 27742317777372353535851937790883648493
-D = -121665 * pow(121666, P - 2, P) % P
-I = pow(2, (P - 1) // 4, P)
-
-
-def _sha512(data):
-    return hashlib.sha512(data).digest()
-
-
-def _sha512_mod_l(data):
-    return int.from_bytes(_sha512(data), "little") % L
-
-
-def _recover_x(y, sign):
-    if y >= P:
-        return None
-    x2 = (y * y - 1) * pow(D * y * y + 1, P - 2, P)
-    if x2 == 0:
-        return None if sign else 0
-    x = pow(x2, (P + 3) // 8, P)
-    if (x * x - x2) % P != 0:
-        x = x * I % P
-    if (x * x - x2) % P != 0:
-        return None
-    if (x & 1) != sign:
-        x = P - x
-    return x
-
-
-def _point_add(a, b):
-    x1, y1, z1, t1 = a
-    x2, y2, z2, t2 = b
-    aa = (y1 - x1) * (y2 - x2) % P
-    bb = (y1 + x1) * (y2 + x2) % P
-    cc = 2 * t1 * t2 * D % P
-    dd = 2 * z1 * z2 % P
-    e = bb - aa
-    f = dd - cc
-    g = dd + cc
-    h = bb + aa
-    return (e * f % P, g * h % P, f * g % P, e * h % P)
-
-
-def _point_mul(scalar, point):
-    result = (0, 1, 1, 0)
-    while scalar > 0:
-        if scalar & 1:
-            result = _point_add(result, point)
-        point = _point_add(point, point)
-        scalar >>= 1
-    return result
-
-
-def _point_compress(point):
-    x, y, z, _ = point
-    zinv = pow(z, P - 2, P)
-    x = x * zinv % P
-    y = y * zinv % P
-    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
-
-
-_GY = 4 * pow(5, P - 2, P) % P
-_GX = _recover_x(_GY, 0)
-_G = (_GX, _GY, 1, _GX * _GY % P)
-
-
-def _secret_expand(seed):
-    digest = _sha512(seed)
-    scalar = int.from_bytes(digest[:32], "little")
-    scalar &= (1 << 254) - 8
-    scalar |= 1 << 254
-    return scalar, digest[32:]
-
-
-def ed25519_public(seed):
-    scalar, _ = _secret_expand(seed)
-    return _point_compress(_point_mul(scalar, _G))
-
-
-def ed25519_sign(seed, message):
-    scalar, prefix = _secret_expand(seed)
-    public = _point_compress(_point_mul(scalar, _G))
-    nonce = _sha512_mod_l(prefix + message)
-    encoded_r = _point_compress(_point_mul(nonce, _G))
-    challenge = _sha512_mod_l(encoded_r + public + message)
-    signature = (nonce + challenge * scalar) % L
-    return encoded_r + int.to_bytes(signature, 32, "little")
-
+from kfarm_crypto import ed25519_public, ed25519_sign
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -163,6 +73,32 @@ def _env_bool(name, default):
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+# Bundles that hold the public CA roots. The coordinator CA file is never the
+# only trust source: public sites must keep working when an internal CA is set.
+SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+)
+
+
+def build_ssl_context(ca_file=""):
+    context = ssl.create_default_context()
+    for path in SYSTEM_CA_BUNDLES:
+        if not os.path.isfile(path):
+            continue
+        try:
+            context.load_verify_locations(path)
+        except (OSError, ssl.SSLError):
+            continue
+    if ca_file and os.path.isfile(ca_file):
+        try:
+            context.load_verify_locations(ca_file)
+        except (OSError, ssl.SSLError):
+            pass
+    return context
+
+
 class Config:
     def __init__(self):
         self.coordinator_url = os.getenv("KFARM_COORDINATOR_URL", "https://localhost:9000")
@@ -172,7 +108,9 @@ class Config:
         self.kinescope_base = os.getenv("KFARM_KINESCOPE_BASE", "https://kinescope.io")
         self.storage_path = Path(os.getenv("KFARM_STORAGE_PATH", "/data/videos")).expanduser()
         self.threads = max(1, _env_int("KFARM_THREADS", 4))
-        self.download_threads = max(1, _env_int("KFARM_DOWNLOAD_THREADS", 2))
+        # One worker thread should be able to download one video at a time, so
+        # concurrency defaults to the configured worker thread count.
+        self.download_threads = max(1, _env_int("KFARM_DOWNLOAD_THREADS", self.threads))
         self.page_rps = max(0.1, _env_float("KFARM_PAGE_RPS", 8.0))
         self.server_rps = max(0.1, _env_float("KFARM_SERVER_RPS", 4.0))
         self.download_rps = max(0.1, _env_float("KFARM_DOWNLOAD_RPS", 2.0))
@@ -182,7 +120,9 @@ class Config:
         self.heartbeat_interval = max(1.0, _env_float("KFARM_HEARTBEAT_INTERVAL", 5.0))
         self.min_free_bytes = max(0, _env_int("KFARM_MIN_FREE_SPACE_GB", 1)) * (1 << 30)
         self.tls_insecure = _env_bool("KFARM_TLS_INSECURE", True)
+        self.coordinator_ca = os.getenv("KFARM_COORDINATOR_CA", "")
         self.download_bytes_per_sec = max(0, _env_int("KFARM_DOWNLOAD_BYTES_PER_SEC", 0))
+        self.max_quality = os.getenv("KFARM_MAX_QUALITY", "").strip().lower()
         self.poll_interval = max(0.2, _env_float("KFARM_POLL_INTERVAL", 1.0))
         self.state_dir = self.storage_path / ".kfarm"
         self.state_path = self.state_dir / "state.json"
@@ -233,6 +173,16 @@ def parse_retry_after(value):
 def retry_delay(attempt, base=1.0, cap=30.0):
     delay = min(cap, base * (2 ** max(0, attempt - 1)))
     return delay * random.uniform(0.5, 1.5)
+
+
+def terminate_process_group(process, sig):
+    try:
+        os.killpg(os.getpgid(process.pid), sig)
+    except (OSError, ProcessLookupError):
+        try:
+            process.send_signal(sig)
+        except OSError:
+            pass
 
 
 class RateLimiter:
@@ -300,7 +250,7 @@ class Coordinator:
         if config.tls_insecure:
             self.ssl_context = ssl._create_unverified_context()
         else:
-            self.ssl_context = ssl.create_default_context()
+            self.ssl_context = build_ssl_context(config.coordinator_ca)
 
     def _signature_headers(self, method, path, body):
         target = self.base + path
@@ -562,6 +512,10 @@ def read_connections():
 
 
 class MetricsCollector:
+    # Throughput is averaged over a rolling window so a short retry pause does
+    # not make the reported speed collapse to zero.
+    RATE_WINDOW = 10.0
+
     def __init__(self, storage_path):
         self.storage_path = Path(storage_path)
         self.started = time.monotonic()
@@ -579,6 +533,32 @@ class MetricsCollector:
         self.bytes_downloaded = 0
         self.check_seconds = 0.0
         self.download_seconds = 0.0
+        self.current_job_id = 0
+        self.check_samples = deque()
+        self.byte_samples = deque()
+
+    def begin_job(self, job_id):
+        """Reset per-job counters when the worker switches to another job."""
+        job_id = int(job_id or 0)
+        if job_id <= 0:
+            return
+        with self.lock:
+            if job_id == self.current_job_id:
+                return
+            self.current_job_id = job_id
+            self.last_sample = time.monotonic()
+            self.last_checks = 0
+            self.last_bytes = 0
+            self.requests = 0
+            self.checks_done = 0
+            self.found = 0
+            self.repeated_attempts = 0
+            self.final_errors = 0
+            self.bytes_downloaded = 0
+            self.check_seconds = 0.0
+            self.download_seconds = 0.0
+            self.check_samples.clear()
+            self.byte_samples.clear()
 
     def record_request(self, status_code, elapsed):
         with self.lock:
@@ -590,18 +570,32 @@ class MetricsCollector:
     def record_check(self, status):
         with self.lock:
             self.checks_done += 1
+            now = time.monotonic()
+            self.check_samples.append(now)
+            self._trim_samples(now)
             if status == "found":
                 self.found += 1
             if status == "failed":
                 self.final_errors += 1
 
-    def record_final_error(self):
+    def record_final_error(self, job_id=0):
         with self.lock:
+            if job_id and self.current_job_id and int(job_id) != self.current_job_id:
+                return
             self.final_errors += 1
 
     def record_bytes(self, count):
         with self.lock:
             self.bytes_downloaded += max(0, count)
+            self.byte_samples.append((time.monotonic(), self.bytes_downloaded))
+            self._trim_samples(self.byte_samples[-1][0])
+
+    def _trim_samples(self, now):
+        window = self.RATE_WINDOW
+        while self.check_samples and now - self.check_samples[0] > window:
+            self.check_samples.popleft()
+        while len(self.byte_samples) > 2 and now - self.byte_samples[1][0] > window:
+            self.byte_samples.popleft()
 
     def record_download_time(self, seconds):
         with self.lock:
@@ -610,11 +604,23 @@ class MetricsCollector:
     def snapshot(self, job_id=0, range_id=0, next_id=0, active_downloads=0, queue_size=0, oldest_in_queue=0):
         with self.lock:
             now = time.monotonic()
-            elapsed = max(0.001, now - self.last_sample)
-            check_delta = self.checks_done - self.last_checks
-            byte_delta = self.bytes_downloaded - self.last_bytes
-            check_rate = check_delta / elapsed
-            byte_rate = int(byte_delta / elapsed)
+            self._trim_samples(now)
+            self.byte_samples.append((now, self.bytes_downloaded))
+            while len(self.byte_samples) > 2 and now - self.byte_samples[1][0] > self.RATE_WINDOW:
+                self.byte_samples.popleft()
+
+            if self.check_samples:
+                span = max(1.0, now - self.check_samples[0])
+                check_rate = len(self.check_samples) / span
+            else:
+                check_rate = 0.0
+            if len(self.byte_samples) >= 2:
+                first_t, first_bytes = self.byte_samples[0]
+                last_t, last_bytes = self.byte_samples[-1]
+                byte_rate = max(0, last_bytes - first_bytes) / max(1.0, last_t - first_t)
+            else:
+                byte_rate = 0.0
+
             avg_check = (self.check_seconds / self.checks_done) if self.checks_done else 0.0
             avg_download = (self.bytes_downloaded / self.download_seconds) if self.download_seconds else 0.0
             self.last_sample = now
@@ -711,19 +717,53 @@ class Agent:
         self.last_checkpoint_write = 0.0
         self.download_queue = queue.Queue(maxsize=max(4, config.download_threads * 2))
         self.download_active = set()
+        # Every download handed out to this process (queued or transferring),
+        # used to keep exactly download_threads videos in flight.
+        self.download_assigned = set()
         self.download_active_lock = threading.Lock()
+        self.cancelled_downloads = set()
+        self.cancelled_lock = threading.Lock()
         self.download_threads = []
+        self.dispatcher_thread = None
         self.heartbeat_thread = None
         self.queue_oldest = 0.0
         self.recovered_range = None
-        self.page_ssl = ssl.create_default_context()
+        self.page_ssl = build_ssl_context()
         self.config.storage_path.mkdir(parents=True, exist_ok=True)
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
         self.current_download_job_id = 0
 
     # -- lifecycle ---------------------------------------------------------
 
+    def kill_orphaned_downloads(self):
+        # A previous agent process may have been killed without taking its
+        # ffmpeg children with it. Those orphans keep writing into the same
+        # part file, which corrupts the download and makes progress stall.
+        marker = str(self.config.storage_path)
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == os.getpid():
+                continue
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as handle:
+                    command = handle.read().replace(b"\0", b" ").decode("utf-8", "replace")
+            except OSError:
+                continue
+            if "ffmpeg" in command and marker in command:
+                self.log.warning("stopping orphaned ffmpeg process %s", pid)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
     def run(self):
+        self.kill_orphaned_downloads()
         self.log.info(
             "started worker=%s id=%s threads=%s download_threads=%s storage=%s",
             self.config.worker_name,
@@ -733,6 +773,7 @@ class Agent:
             self.config.storage_path,
         )
         self.recover()
+        self.reset_worker_downloads()
         self.start_threads()
         try:
             while not self.stop_event.is_set():
@@ -750,7 +791,7 @@ class Agent:
                     continue
 
                 outcome = self.coordinator.post(
-                    "/api/workers/%d/next" % self.config.worker_id,
+                    "/api/workers/%d/next/range" % self.config.worker_id,
                     {},
                     retries=0,
                     timeout=45.0,
@@ -765,10 +806,6 @@ class Agent:
                 kind = work.get("kind")
                 if kind == "range" and work.get("range"):
                     self.process_range(work)
-                elif kind == "download" and work.get("video"):
-                    self.enqueue_download(work)
-                    if self.download_queue.qsize() >= self.config.download_threads:
-                        self.stop_event.wait(0.5)
                 else:
                     self.log.warning("coordinator returned unknown work: %s", kind)
                     self.stop_event.wait(self.config.poll_interval)
@@ -789,6 +826,12 @@ class Agent:
             )
             thread.start()
             self.download_threads.append(thread)
+        self.dispatcher_thread = threading.Thread(
+            target=self.download_dispatch_loop,
+            name="download-dispatch",
+            daemon=True,
+        )
+        self.dispatcher_thread.start()
 
     def shutdown(self):
         if self.stop_event.is_set():
@@ -798,9 +841,28 @@ class Agent:
         self.send_heartbeat()
         for thread in self.download_threads:
             thread.join(timeout=8.0)
+        if self.dispatcher_thread is not None:
+            self.dispatcher_thread.join(timeout=2.0)
         if self.heartbeat_thread is not None:
             self.heartbeat_thread.join(timeout=8.0)
         self.log.info("stopped")
+
+    def reset_worker_downloads(self):
+        # A previous agent run may have left items marked "downloading" in the
+        # coordinator. Release them so this process can resume the files and
+        # keep downloading several videos in parallel.
+        if self.config.worker_id <= 0:
+            return
+        outcome = self.coordinator.post(
+            "/api/workers/%d/downloads/reset" % self.config.worker_id,
+            {},
+            retries=1,
+            timeout=15.0,
+        )
+        if outcome.ok and isinstance(outcome.data, dict):
+            count = int(outcome.data.get("reset") or 0)
+            if count:
+                self.log.info("released %s stale download claims", count)
 
     def recover(self):
         saved = self.state.get_range()
@@ -849,9 +911,18 @@ class Agent:
         )
         if not outcome.ok:
             self.log.warning("heartbeat failed with status %s", outcome.status)
-        elif isinstance(outcome.data, dict) and outcome.data.get("range_lost"):
-            self.log.info("range %s is no longer leased, stopping current work", range_id)
-            self.range_cancel.set()
+        elif isinstance(outcome.data, dict):
+            if outcome.data.get("range_lost"):
+                self.log.info("range %s is no longer leased, stopping current work", range_id)
+                self.range_cancel.set()
+            cancelled = outcome.data.get("cancel_videos") or []
+            if cancelled:
+                with self.cancelled_lock:
+                    for raw in cancelled:
+                        try:
+                            self.cancelled_downloads.add(int(raw))
+                        except (TypeError, ValueError):
+                            continue
         return outcome
 
     def update_range_checkpoint(self, range_id, next_id, force=False):
@@ -893,6 +964,7 @@ class Agent:
         if range_id <= 0 or range_end < range_start:
             self.log.warning("invalid range lease: %s", block)
             return
+        self.metrics.begin_job(job_id)
 
         limits = work.get("limits")
         self.job_limits = limits if isinstance(limits, dict) else {}
@@ -1185,15 +1257,79 @@ class Agent:
 
     # -- downloads ---------------------------------------------------------
 
+    def download_cancelled(self, video_id):
+        with self.cancelled_lock:
+            return video_id in self.cancelled_downloads
+
+    def forget_download_cancel(self, video_id):
+        with self.cancelled_lock:
+            self.cancelled_downloads.discard(video_id)
+
     def enqueue_download(self, work):
         if not self.queue_oldest:
             self.queue_oldest = time.monotonic()
         while not self.stop_event.is_set():
             try:
                 self.download_queue.put(work, timeout=0.5)
-                return
+                return True
             except queue.Full:
                 continue
+        return False
+
+    def download_dispatch_loop(self):
+        # Pull download assignments independently from parse ranges. A long
+        # parse search used to block the single agent loop, so discovered
+        # videos sat untouched until the search finished.
+        while not self.stop_event.is_set():
+            with self.download_active_lock:
+                busy = len(self.download_assigned)
+            if busy >= self.config.download_threads:
+                self.stop_event.wait(0.1)
+                continue
+
+            outcome = self.coordinator.post(
+                "/api/workers/%d/next/download" % self.config.worker_id,
+                {},
+                retries=0,
+                timeout=15.0,
+            )
+            if self.stop_event.is_set():
+                break
+            if not outcome.ok or outcome.status == 204 or not outcome.data:
+                if not outcome.ok and outcome.status not in (0, 204, 408):
+                    self.log.warning("download dispatch failed with status %s", outcome.status)
+                self.stop_event.wait(self.config.poll_interval)
+                continue
+
+            work = outcome.data
+            if not isinstance(work, dict) or work.get("kind") != "download" or not work.get("video"):
+                self.stop_event.wait(self.config.poll_interval)
+                continue
+
+            video_id = int((work.get("video") or {}).get("id") or 0)
+            if video_id <= 0:
+                continue
+            # A paused job can be resumed before the worker has finished
+            # aborting the old transfer, so the coordinator may hand out the
+            # same video again. Wait for the old task to leave the slot before
+            # enqueueing the new claim instead of dropping it.
+            while not self.stop_event.is_set():
+                with self.download_active_lock:
+                    duplicate = video_id in self.download_assigned
+                if not duplicate:
+                    break
+                self.stop_event.wait(0.1)
+            if self.stop_event.is_set():
+                break
+            # A fresh assignment supersedes a pause cancel flag left from an
+            # earlier attempt. If the job is paused again a heartbeat will set
+            # the flag before the queued item starts.
+            self.forget_download_cancel(video_id)
+            with self.download_active_lock:
+                self.download_assigned.add(video_id)
+            if not self.enqueue_download(work):
+                with self.download_active_lock:
+                    self.download_assigned.discard(video_id)
 
     def download_loop(self):
         while not self.stop_event.is_set():
@@ -1201,12 +1337,18 @@ class Agent:
                 work = self.download_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
+            video_id = 0
             try:
+                video = dict(work.get("video") or {})
+                video_id = int(video.get("id") or 0)
                 self.process_download(work)
             except Exception:
                 self.log.error("download worker failed\n%s", traceback.format_exc())
             finally:
                 self.download_queue.task_done()
+                if video_id > 0:
+                    with self.download_active_lock:
+                        self.download_assigned.discard(video_id)
                 if self.download_queue.empty():
                     self.queue_oldest = 0.0
 
@@ -1214,14 +1356,24 @@ class Agent:
         video = dict(work.get("video") or {})
         video_id = int(video.get("id") or 0)
         job_id = int(work.get("job_id") or video.get("job_id") or 0)
+        with self.range_lock:
+            has_active_range = self.active_range is not None
+        if not has_active_range:
+            self.metrics.begin_job(job_id)
         metadata = dict(video.get("metadata") or {})
         source_url = metadata.get("source_url") or ""
         download_url = metadata.get("download_url") or ""
         title = metadata.get("title") or ("Video %d" % video_id)
+        if video_id > 0 and self.download_cancelled(video_id):
+            # The operator paused the job while this item was still queued.
+            # Leave the partial file alone and let the coordinator hand the
+            # video out again after resume.
+            self.log.info("download of queued video %s cancelled by pause", video_id)
+            return
         if video_id <= 0 or not download_url:
             self.log.warning("download item has no media url, video=%s", video_id)
             if video_id > 0:
-                self.fail_download(video_id, "video has no download url")
+                self.fail_download(video_id, "video has no download url", job_id)
             return
 
         external_id = external_identifier(source_url, video_id)
@@ -1231,7 +1383,7 @@ class Agent:
         part_path = target_dir / "video.mp4.part"
 
         if not self.inside_storage(final_path):
-            self.fail_download(video_id, "storage path escaped the configured root")
+            self.fail_download(video_id, "storage path escaped the configured root", job_id)
             return
 
         with self.download_active_lock:
@@ -1261,9 +1413,48 @@ class Agent:
         started = time.monotonic()
 
         self.current_download_job_id = job_id
+
+        def on_progress(bytes_done, speed):
+            try:
+                self.report_download_progress(video_id, bytes_done, speed)
+            except Exception:
+                self.log.debug("could not report download progress for video %s", video_id)
+
         try:
             if not final_path.exists() or final_path.stat().st_size <= 0:
-                self.download_media(source_url, download_url, part_path)
+                last_error = None
+                for attempt in range(1, 4):
+                    if self.stop_event.is_set():
+                        raise RuntimeError("stopped before download")
+                    try:
+                        self.download_media(
+                            source_url, download_url, part_path,
+                            on_progress=on_progress,
+                            is_cancelled=lambda: self.download_cancelled(video_id),
+                        )
+                        last_error = None
+                        break
+                    except MediaMissingError:
+                        raise
+                    except DownloadCancelled:
+                        raise
+                    except Exception as error:
+                        last_error = error
+                        if self.stop_event.is_set():
+                            raise
+                        if attempt < 3:
+                            self.log.warning(
+                                "download attempt %d for video %s failed: %s",
+                                attempt, video_id, error,
+                            )
+                            if part_path.exists():
+                                try:
+                                    part_path.unlink()
+                                except OSError:
+                                    pass
+                            self.stop_event.wait(retry_delay(attempt))
+                if last_error is not None:
+                    raise last_error
                 if not part_path.exists() or part_path.stat().st_size <= 0:
                     raise RuntimeError("media download produced an empty file")
                 os.replace(part_path, final_path)
@@ -1284,6 +1475,25 @@ class Agent:
             })
             self.metrics.record_download_time(time.monotonic() - started)
 
+            thumbnail_path = target_dir / "thumb.jpg"
+            thumbnail_uploaded = False
+            if self.save_thumbnail(final_path, thumbnail_path):
+                try:
+                    thumb_outcome = self.coordinator.post(
+                        "/api/workers/%d/upload/%d?thumbnail=1" % (self.config.worker_id, video_id),
+                        {},
+                        retries=2,
+                        timeout=30.0,
+                    )
+                    thumb_link = thumb_outcome.data.get("link") if isinstance(thumb_outcome.data, dict) else ""
+                    if thumb_outcome.ok and thumb_link:
+                        upload_file(thumb_link, thumbnail_path, self.config, content_type="image/jpeg")
+                        thumbnail_uploaded = True
+                    else:
+                        self.log.warning("could not get a thumbnail upload link for video %s", video_id)
+                except Exception as error:
+                    self.log.warning("could not upload thumbnail for video %s: %s", video_id, error)
+
             link_outcome = self.coordinator.post(
                 "/api/workers/%d/upload/%d" % (self.config.worker_id, video_id),
                 {},
@@ -1303,6 +1513,7 @@ class Agent:
                     "mime_type": "video/mp4",
                     "checksum": checksum,
                     "local_path": str(final_path),
+                    "thumbnail": thumbnail_uploaded,
                 },
                 retries=2,
                 timeout=30.0,
@@ -1311,6 +1522,40 @@ class Agent:
                 raise RuntimeError("completion request failed with status %s" % complete_outcome.status)
             self.state.clear_download(video_id)
             self.log.info("video %s uploaded, %s bytes", video_id, size)
+        except DownloadCancelled:
+            self.forget_download_cancel(video_id)
+            self.log.info("download of video %s was paused and can resume later", video_id)
+            write_metadata(target_dir / "metadata.json", {
+                "id": external_id,
+                "video_id": video_id,
+                "job_id": job_id,
+                "title": title,
+                "source_url": source_url,
+                "download_url": download_url,
+                "status": "paused",
+                "path": str(final_path),
+            })
+            self.state.record_download(video_id, {"status": "paused"})
+        except MediaMissingError as error:
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            self.log.info("video %s is not available upstream, skipped", video_id)
+            write_metadata(target_dir / "metadata.json", {
+                "id": external_id,
+                "video_id": video_id,
+                "job_id": job_id,
+                "title": title,
+                "source_url": source_url,
+                "download_url": download_url,
+                "status": "missing",
+                "error": str(error)[:300],
+                "path": str(final_path),
+            })
+            self.state.record_download(video_id, {"status": "missing", "error": str(error)[:300]})
+            self.skip_download(video_id, str(error))
         except Exception as error:
             if self.stop_event.is_set():
                 self.log.info("download of video %s interrupted and left for resume", video_id)
@@ -1340,15 +1585,15 @@ class Agent:
                     "path": str(final_path),
                 })
                 self.state.record_download(video_id, {"status": "failed", "error": str(error)[:300]})
-                self.fail_download(video_id, str(error))
+                self.fail_download(video_id, str(error), job_id)
         finally:
             with self.download_active_lock:
                 self.download_active.discard(video_id)
             if not self.download_active:
                 self.current_download_job_id = 0 # Clear when done
 
-    def fail_download(self, video_id, message):
-        self.metrics.record_final_error()
+    def fail_download(self, video_id, message, job_id=0):
+        self.metrics.record_final_error(job_id)
         self.coordinator.post(
             "/api/workers/%d/videos/%d/fail" % (self.config.worker_id, video_id),
             {"error_message": message[:500]},
@@ -1356,8 +1601,52 @@ class Agent:
             timeout=15.0,
         )
 
+    def skip_download(self, video_id, message):
+        # A video that the source no longer serves is an expected outcome, not
+        # a failure, so it is reported separately and does not raise an alert.
+        self.coordinator.post(
+            "/api/workers/%d/videos/%d/fail" % (self.config.worker_id, video_id),
+            {"error_message": message[:500], "missing": True},
+            retries=1,
+            timeout=15.0,
+        )
+
     def video_directory(self, external_id):
         return self.config.storage_path / identifier_prefix(external_id) / external_id
+
+    def save_thumbnail(self, video_path, thumbnail_path):
+        """Write a JPEG preview from the first video frame.
+
+        The caller treats a failure as non-fatal: a missing preview must never
+        fail an otherwise successful download.
+        """
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            self.log.warning("ffmpeg is not available, skipping thumbnail")
+            return False
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                    "-ss", "0", "-i", str(video_path),
+                    "-frames:v", "1", "-vf", "scale=480:-2",
+                    "-q:v", "4", str(thumbnail_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=60,
+            )
+        except Exception as error:
+            self.log.warning("could not generate thumbnail for %s: %s", video_path, error)
+            return False
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            self.log.warning("ffmpeg thumbnail failed for %s: %s", video_path, detail[:200])
+            return False
+        try:
+            return thumbnail_path.exists() and thumbnail_path.stat().st_size > 0
+        except OSError:
+            return False
 
     def inside_storage(self, path):
         try:
@@ -1366,18 +1655,70 @@ class Agent:
         except ValueError:
             return False
 
-    def download_media(self, source_url, download_url, part_path):
+    def report_download_progress(self, video_id, bytes_done, speed):
+        self.coordinator.post(
+            "/api/workers/%d/videos/%d/progress" % (self.config.worker_id, video_id),
+            {"bytes": max(0, int(bytes_done)), "speed": max(0, int(speed))},
+            retries=0,
+            timeout=5.0,
+        )
+
+    def download_media(self, source_url, download_url, part_path, on_progress=None, is_cancelled=None):
+        if is_cancelled and is_cancelled():
+            raise DownloadCancelled()
         limiter = self.host_limiter(download_url)
         if not self.download_limiter.acquire(self.stop_event):
             raise RuntimeError("stopped before download")
         if not limiter.acquire(self.stop_event):
             raise RuntimeError("stopped before download")
+        if is_cancelled and is_cancelled():
+            raise DownloadCancelled()
         if is_hls_url(download_url):
-            self.download_hls(source_url, download_url, part_path)
+            self.download_hls(source_url, download_url, part_path, on_progress, is_cancelled)
         else:
-            self.download_direct(source_url, download_url, part_path)
+            self.download_direct(source_url, download_url, part_path, on_progress=on_progress, is_cancelled=is_cancelled)
 
-    def download_hls(self, source_url, download_url, part_path):
+    def select_hls_variant(self, source_url, download_url):
+        # The master playlist advertises every rendition. By default ffmpeg
+        # picks the highest bandwidth, which is not always desirable on a slow
+        # link. KFARM_MAX_QUALITY caps the rendition height, e.g. "360".
+        #
+        # Video and audio often live in separate playlists (EXT-X-MEDIA). If we
+        # hand ffmpeg only the video variant, the downloaded file has no sound,
+        # so resolve the matching audio rendition as a second input.
+        cap = 0
+        value = self.config.max_quality.rstrip("p")
+        if value.isdigit():
+            cap = int(value)
+        try:
+            request = urllib.request.Request(download_url, headers={
+                "User-Agent": USER_AGENT,
+                "Referer": source_url,
+            })
+            with urllib.request.urlopen(
+                request,
+                timeout=self.config.request_timeout,
+                context=self.page_ssl,
+            ) as response:
+                text = response.read(256 * 1024).decode("utf-8", "replace")
+        except Exception as error:
+            self.log.warning("could not inspect HLS variants: %s", error)
+            return download_url, ""
+        variants = parse_hls_variants(text, download_url)
+        if not variants:
+            # Already a media playlist: ffmpeg can demux it directly.
+            return download_url, ""
+        chosen = select_hls_rendition(variants, cap)
+        if not chosen:
+            chosen = max(variants, key=lambda item: (item["height"], item["bandwidth"]))
+        audio_url = ""
+        group = chosen.get("audio_group") or ""
+        if group:
+            audio_url = parse_hls_audio_renditions(text, download_url).get(group, "")
+        return chosen["url"], audio_url
+
+    def download_hls(self, source_url, download_url, part_path, on_progress=None, is_cancelled=None):
+        download_url, audio_url = self.select_hls_variant(source_url, download_url)
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             raise RuntimeError("ffmpeg is not installed on the worker")
@@ -1385,45 +1726,98 @@ class Agent:
             part_path.unlink()
         part_path.parent.mkdir(parents=True, exist_ok=True)
         headers = "Referer: %s\r\nUser-Agent: %s\r\n" % (source_url, USER_AGENT)
+        inputs = ["-headers", headers, "-i", download_url]
+        if audio_url:
+            inputs += ["-headers", headers, "-i", audio_url]
+            maps = ["-map", "0:v:0", "-map", "1:a:0?"]
+        else:
+            maps = ["-map", "0:v:0", "-map", "0:a:0?"]
+        # ffmpeg 9.x hangs inside its HLS demuxer when the HTTP reconnect
+        # options are set ("Failed to open an initialization section"). The
+        # download is retried as a whole by the attempts loop instead.
         base = [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-            "-headers", headers, "-i", download_url,
-            "-c", "copy",
-        ]
+            "-rw_timeout", "20000000",
+        ] + inputs + maps + ["-c", "copy"]
         output = ["-movflags", "+faststart", "-f", "mp4", str(part_path)]
         attempts = [
             base + ["-bsf:a", "aac_adtstoasc"] + output,
             base + output,
         ]
+        if audio_url:
+            # If the separate audio rendition is broken, keep the video instead
+            # of failing the whole download.
+            video_only = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-rw_timeout", "20000000",
+                "-headers", headers, "-i", download_url,
+                "-map", "0:v:0", "-c", "copy",
+            ]
+            attempts.append(video_only + output)
         last_error = ""
+        cancelled = False
         for command in attempts:
             if self.stop_event.is_set():
+                break
+            if is_cancelled and is_cancelled():
+                cancelled = True
                 break
             try:
                 process = subprocess.Popen(
                     command,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
+                    start_new_session=True,
                 )
             except Exception as error:
                 last_error = str(error)
                 continue
             deadline = time.monotonic() + self.config.download_timeout
             timed_out = False
+            last_size = 0
+            reported_at = time.monotonic()
+            reported_size = 0
             while process.poll() is None:
                 if self.stop_event.is_set():
-                    process.terminate()
+                    terminate_process_group(process, signal.SIGTERM)
                     try:
                         process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        process.kill()
+                        terminate_process_group(process, signal.SIGKILL)
+                    break
+                if is_cancelled and is_cancelled():
+                    cancelled = True
+                    terminate_process_group(process, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        terminate_process_group(process, signal.SIGKILL)
                     break
                 if time.monotonic() > deadline:
                     timed_out = True
-                    process.kill()
+                    terminate_process_group(process, signal.SIGKILL)
                     break
+                # ffmpeg writes the HLS stream into the part file; sample its
+                # growth so heartbeats expose a real download speed.
+                try:
+                    size = part_path.stat().st_size
+                except OSError:
+                    size = 0
+                if size > last_size:
+                    self.metrics.record_bytes(size - last_size)
+                    last_size = size
+                now = time.monotonic()
+                if on_progress and now - reported_at >= 2.0:
+                    elapsed = max(0.001, now - reported_at)
+                    on_progress(size, (size - reported_size) / elapsed)
+                    reported_at = now
+                    reported_size = size
                 self.stop_event.wait(0.5)
             _, stderr = process.communicate()
+            if cancelled or (is_cancelled and is_cancelled()):
+                if part_path.exists():
+                    part_path.unlink()
+                raise DownloadCancelled()
             if self.stop_event.is_set():
                 if part_path.exists():
                     part_path.unlink()
@@ -1438,9 +1832,15 @@ class Agent:
                 part_path.unlink()
         if part_path.exists():
             part_path.unlink()
+        if cancelled or (is_cancelled and is_cancelled()):
+            raise DownloadCancelled()
+        if media_is_missing(last_error):
+            raise MediaMissingError("media is not available upstream: %s" % (last_error or "unknown error"))
         raise RuntimeError("ffmpeg failed: %s" % (last_error or "unknown error"))
 
-    def download_direct(self, source_url, download_url, part_path, allow_restart=True):
+    def download_direct(self, source_url, download_url, part_path, allow_restart=True, on_progress=None, is_cancelled=None):
+        if is_cancelled and is_cancelled():
+            raise DownloadCancelled()
         part_path.parent.mkdir(parents=True, exist_ok=True)
 
         offset = part_path.stat().st_size if part_path.exists() else 0
@@ -1463,8 +1863,13 @@ class Agent:
             if error.code == 416 and part_path.exists():
                 part_path.unlink()
                 if allow_restart:
-                    return self.download_direct(source_url, download_url, part_path, False)
+                    return self.download_direct(
+                        source_url, download_url, part_path, False,
+                        on_progress=on_progress, is_cancelled=is_cancelled,
+                    )
                 raise RuntimeError("partial download was rejected after restart")
+            if error.code in (404, 410):
+                raise MediaMissingError("media is not available upstream: HTTP %s" % error.code)
             raise RuntimeError("download request failed with status %s" % error.code)
 
         with response:
@@ -1486,17 +1891,28 @@ class Agent:
                 total = offset + int(response.headers.get("Content-Length"))
             started = time.monotonic()
             written = offset
+            reported_at = started
+            reported_size = offset
             with open(part_path, mode) as stream:
                 while not self.stop_event.is_set():
+                    if is_cancelled and is_cancelled():
+                        raise DownloadCancelled()
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
                     stream.write(chunk)
                     written += len(chunk)
                     self.metrics.record_bytes(len(chunk))
+                    now = time.monotonic()
+                    if on_progress and now - reported_at >= 2.0:
+                        on_progress(written, (written - reported_size) / max(0.001, now - reported_at))
+                        reported_at = now
+                        reported_size = written
                     throttle(self.config.download_bytes_per_sec, written - offset, started, self.stop_event)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if is_cancelled and is_cancelled():
+                raise DownloadCancelled()
             if self.stop_event.is_set():
                 raise RuntimeError("download interrupted")
             if total is not None and written != total:
@@ -1512,6 +1928,21 @@ class CheckResult:
         self.http_status = http_status
         self.attempts = attempts
         self.message = message
+
+
+class DownloadCancelled(RuntimeError):
+    """Raised when the coordinator pauses or stops a download mid-transfer."""
+
+
+class MediaMissingError(RuntimeError):
+    """Raised when the source or CDN reports that the media is gone."""
+
+
+def media_is_missing(message):
+    text = str(message or "").lower()
+    if "not found" in text:
+        return True
+    return re.search(r"\b(?:404|410)\b", text) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1560,6 +1991,67 @@ def parse_media_metadata(html, identifier, page_url):
 def is_hls_url(url):
     path = urllib.parse.urlsplit(url).path.lower()
     return path.endswith(".m3u8") or path.endswith(".m3u")
+
+
+def parse_hls_variants(text, base_url):
+    """Return the renditions advertised by an HLS master playlist."""
+    variants = []
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        match = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+        bandwidth = re.search(r"BANDWIDTH=(\d+)", line)
+        audio = re.search(r'AUDIO="([^"]+)"', line)
+        if not match:
+            continue
+        uri = ""
+        for candidate in lines[index + 1:]:
+            candidate = candidate.strip()
+            if candidate and not candidate.startswith("#"):
+                uri = candidate
+                break
+        if not uri:
+            continue
+        variants.append({
+            "height": int(match.group(2)),
+            "bandwidth": int(bandwidth.group(1)) if bandwidth else 0,
+            "audio_group": audio.group(1) if audio else "",
+            "url": urllib.parse.urljoin(base_url, uri),
+        })
+    return variants
+
+
+def parse_hls_audio_renditions(text, base_url):
+    """Map EXT-X-MEDIA audio group ids to their playlist URLs."""
+    renditions = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("#EXT-X-MEDIA"):
+            continue
+        if "TYPE=AUDIO" not in line:
+            continue
+        group = re.search(r'GROUP-ID="([^"]+)"', line)
+        uri = re.search(r'URI="([^"]+)"', line)
+        if not group or not uri:
+            continue
+        renditions.setdefault(
+            group.group(1),
+            urllib.parse.urljoin(base_url, uri.group(1)),
+        )
+    return renditions
+
+
+def select_hls_rendition(variants, cap):
+    """Pick the best rendition whose height does not exceed cap."""
+    if cap <= 0 or not variants:
+        return None
+    allowed = [item for item in variants if item["height"] <= cap]
+    if allowed:
+        allowed.sort(key=lambda item: (item["height"], item["bandwidth"]), reverse=True)
+        return allowed[0]
+    variants = sorted(variants, key=lambda item: (item["height"], item["bandwidth"]))
+    return variants[0]
 
 
 def external_identifier(source_url, fallback):
@@ -1616,12 +2108,12 @@ def throttle(bytes_per_second, transferred, started, stop_event):
         stop_event.wait(min(expected - elapsed, 1.0))
 
 
-def upload_file(url, path, config):
+def upload_file(url, path, config, content_type="video/mp4"):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise RuntimeError("invalid upload url")
     if parts.scheme == "https":
-        context = ssl._create_unverified_context() if config.tls_insecure else ssl.create_default_context()
+        context = ssl._create_unverified_context() if config.tls_insecure else build_ssl_context(config.coordinator_ca)
         connection = http.client.HTTPSConnection(
             parts.hostname,
             parts.port,
@@ -1643,7 +2135,7 @@ def upload_file(url, path, config):
         try:
             with open(path, "rb") as stream:
                 connection.request("PUT", target, body=stream, headers={
-                    "Content-Type": "video/mp4",
+                    "Content-Type": content_type,
                     "Content-Length": str(size),
                 })
                 response = connection.getresponse()
@@ -1660,7 +2152,7 @@ def upload_file(url, path, config):
             if attempt < 3:
                 time.sleep(retry_delay(attempt))
                 if parts.scheme == "https":
-                    context = ssl._create_unverified_context() if config.tls_insecure else ssl.create_default_context()
+                    context = ssl._create_unverified_context() if config.tls_insecure else build_ssl_context(config.coordinator_ca)
                     connection = http.client.HTTPSConnection(
                         parts.hostname,
                         parts.port,

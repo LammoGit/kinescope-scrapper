@@ -15,6 +15,55 @@ import (
 func LoadStreamRouter(router gin.IRouter, app *app.App) {
 	user := router.Group("", bearerAuthMiddleware(app))
 
+	// Single multiplexed stream for browser clients. Browsers cap HTTP/1.1
+	// connections per origin (usually six); keeping every live feed on one
+	// connection leaves room for regular API requests.
+	user.GET("/updates", func(c *gin.Context) {
+		topics := []string{
+			"worker-update-*",
+			"worker-metrics-*",
+			"job-update-*",
+			"job-metrics-*",
+			"video-*",
+			"events-*",
+		}
+		app.Hub.ServeSSE(c, topics, func() ([]sse.SSEMessage, bool) {
+			ctx := c.Request.Context()
+			workers, err := app.Worker.GetWorkers(ctx)
+			if err != nil {
+				return nil, false
+			}
+			workerMetrics, err := app.Telemetry.GetWorkersMetrics(ctx)
+			if err != nil {
+				return nil, false
+			}
+			jobs, err := app.Job.GetJobs(ctx)
+			if err != nil {
+				return nil, false
+			}
+			jobMetrics, err := app.Telemetry.GetJobsMetrics(ctx)
+			if err != nil {
+				return nil, false
+			}
+			videos, err := app.Video.GetRecommended(ctx, 1000, 0)
+			if err != nil {
+				return nil, false
+			}
+			events, err := app.Event.GetEvents(ctx)
+			if err != nil {
+				return nil, false
+			}
+			return []sse.SSEMessage{
+				{Event: "worker.update", Data: workers},
+				{Event: "worker.metrics", Data: workerMetrics},
+				{Event: "job.update", Data: jobs},
+				{Event: "job.metrics", Data: jobMetrics},
+				{Event: "video.update", Data: videos},
+				{Event: "event", Data: events},
+			}, true
+		})
+	})
+
 	// Channel for worker to receive commands
 	router.GET("/workers/commands", func(c *gin.Context) {
 		var topics []string

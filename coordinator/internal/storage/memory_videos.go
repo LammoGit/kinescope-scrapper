@@ -127,6 +127,54 @@ func (vr *VideoRepository) GetVideosByJobID(ctx context.Context, jobID int) ([]d
 	return res, nil
 }
 
+// GetVideoBySourceURL returns the oldest video recorded for a source page.
+func (vr *VideoRepository) GetVideoBySourceURL(ctx context.Context, sourceURL string) (domain.Video, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Video{}, err
+	}
+
+	vr.mu.RLock()
+	defer vr.mu.RUnlock()
+
+	var found domain.Video
+	ok := false
+	for _, video := range vr.videos {
+		if video.Metadata.SourceURL != sourceURL {
+			continue
+		}
+		if !ok || video.ID < found.ID {
+			found = video
+			ok = true
+		}
+	}
+	if !ok {
+		return domain.Video{}, ErrVideoNotFoundByID
+	}
+	return found, nil
+}
+
+// DetachVideosFromJob keeps downloaded media after its job is removed.
+func (vr *VideoRepository) DetachVideosFromJob(ctx context.Context, jobID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if jobID <= 0 {
+		return nil
+	}
+
+	vr.mu.Lock()
+	defer vr.mu.Unlock()
+
+	for id, video := range vr.videos {
+		if video.JobID != jobID {
+			continue
+		}
+		video.JobID = 0
+		vr.videos[id] = video
+	}
+	return nil
+}
+
 // DeleteVideoByID removes a video by its identifier
 func (vr *VideoRepository) DeleteVideoByID(ctx context.Context, id int) error {
 	if err := ctx.Err(); err != nil {

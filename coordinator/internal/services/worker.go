@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Errors
@@ -18,18 +20,73 @@ var (
 	ErrWorkerKeyIsEmpty         = utility.NewInternalError("worker doesn't have a signature key")
 )
 
+const workerHeartbeatTTL = 30 * time.Second
+
 // WorkerService exposes registered workers
 type WorkerService struct {
-	storage st.Storage
-	hub     *sse.Hub
+	storage   st.Storage
+	hub       *sse.Hub
+	mu        sync.Mutex
+	lastSeen  map[int]time.Time
+	startedAt time.Time
 }
 
 // NewWorkerService creates a new WorkerService
-func NewWorkerService(_ context.Context, hub *sse.Hub, storage st.Storage) (*WorkerService, error) {
+func NewWorkerService(ctx context.Context, hub *sse.Hub, storage st.Storage) (*WorkerService, error) {
 	if storage == nil {
 		return nil, ErrWorkerStorageUnavailable
 	}
-	return &WorkerService{storage: storage, hub: hub}, nil
+	service := &WorkerService{
+		storage:   storage,
+		hub:       hub,
+		lastSeen:  make(map[int]time.Time),
+		startedAt: time.Now(),
+	}
+	go service.watchWorkerHeartbeats(ctx)
+	return service, nil
+}
+
+func (s *WorkerService) watchWorkerHeartbeats(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.markStaleWorkersOff(ctx)
+		}
+	}
+}
+
+func (s *WorkerService) markStaleWorkersOff(ctx context.Context) {
+	workers, err := s.storage.GetWorkers(ctx)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, worker := range workers {
+		if worker.Status == domain.WorkerStatusOff || worker.Status == domain.WorkerStatusUpgrading {
+			continue
+		}
+		s.mu.Lock()
+		seen, ok := s.lastSeen[worker.ID]
+		s.mu.Unlock()
+		if !ok && now.Sub(s.startedAt) < workerHeartbeatTTL {
+			continue
+		}
+		if ok && now.Sub(seen) <= workerHeartbeatTTL {
+			continue
+		}
+		markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := s.SetWorkerStatus(markCtx, worker.ID, domain.WorkerStatusOff)
+		cancel()
+		if err != nil {
+			slog.Warn("Failed to mark stale worker offline", "workerID", worker.ID, "error", err)
+			continue
+		}
+		slog.Warn("Worker heartbeat timed out", "workerID", worker.ID)
+	}
 }
 
 // CreateWorker registers a new worker and returns it
@@ -65,6 +122,9 @@ func (s *WorkerService) TouchWorker(ctx context.Context, id int) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.lastSeen[id] = time.Now()
+	s.mu.Unlock()
 	if worker.Status != domain.WorkerStatusOff {
 		return nil
 	}

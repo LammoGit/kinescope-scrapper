@@ -1,8 +1,9 @@
 # KFARM worker agent
 
-`main.py` is the canonical worker agent. It is a single file with no third
-party dependencies, so Ansible can copy it to a remote host and start it with
-the system Python.
+`main.py` is the canonical worker agent runtime. It uses only the Python
+standard library, so Ansible can copy it to a remote host and start it with the
+system Python. The Ed25519 signer lives next to it in `kfarm_crypto.py`, which
+provisioning installs as `/opt/kfarm/kfarm_crypto.py`.
 
 This directory is the only home of the worker agent. The coordinator has no
 embedded or copied agent source, neither in its Go packages nor in its image.
@@ -36,7 +37,7 @@ as flags for local testing.
 | `KFARM_SIGNING_KEY` | required | Hex encoded 32 byte Ed25519 seed |
 | `KFARM_STORAGE_PATH` | `/data/videos` | Root for local media and state |
 | `KFARM_THREADS` | `4` | Identifier check threads |
-| `KFARM_DOWNLOAD_THREADS` | `2` | Concurrent download threads |
+| `KFARM_DOWNLOAD_THREADS` | value of `KFARM_THREADS` | Concurrent download threads (one video per thread) |
 | `KFARM_PAGE_RPS` | `8` | Global page request limit |
 | `KFARM_SERVER_RPS` | `4` | Per host request limit |
 | `KFARM_DOWNLOAD_RPS` | `2` | Global download start limit |
@@ -46,8 +47,15 @@ as flags for local testing.
 | `KFARM_HEARTBEAT_INTERVAL` | `5` | Heartbeat and lease renewal interval |
 | `KFARM_MIN_FREE_SPACE_GB` | `1` | Stop leasing new blocks below this free space |
 | `KFARM_DOWNLOAD_BYTES_PER_SEC` | `0` | Optional direct download throttle |
+| `KFARM_MAX_QUALITY` | empty | Cap HLS rendition height, for example `360` |
 | `KFARM_TLS_INSECURE` | `1` | Skip coordinator and S3 certificate checks |
 | `KFARM_KINESCOPE_BASE` | `https://kinescope.io` | Source site base URL |
+
+The provisioner can also write `http_proxy`, `https_proxy`, `no_proxy` and their
+uppercase variants to `agent.env` from `KFARM_AGENT_HTTP_PROXY` and
+`KFARM_AGENT_NO_PROXY`. ffmpeg and the coordinator client inherit them, so a
+worker behind a proxy downloads media and still reaches the coordinator
+directly through the bypass list.
 
 `KFARM_TLS_INSECURE=1` exists because the lab stand uses a self signed
 certificate. The provisioner sets it to `0` and installs `/opt/kfarm/ca.crt`
@@ -116,6 +124,9 @@ hashed and moved with `os.replace`.
 
 Uploads stream the final file to the presigned URL and retry transient S3
 errors. The completion call records size, MIME type, checksum and local path.
+After a successful download the agent also extracts the first video frame with
+`ffmpeg` into `thumb.jpg`, uploads it and records the preview key. A thumbnail
+failure is logged and does not fail the download.
 
 ## Rate limits and retries
 
