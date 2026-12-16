@@ -1,8 +1,10 @@
 services:
   db:
     image: postgres:16
-    env_file:
-      - .env
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-user}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-password}"
+      POSTGRES_DB: "${POSTGRES_DB:-db}"
     container_name: scrappy_db
     ports:
       - "5432:5432"
@@ -17,13 +19,11 @@ services:
 
   s3:
     image: dxflrs/garage:v2.5.0
-    env_file:
-      - .env
     environment:
-      GARAGE_RPC_SECRET: ${S3_RPC_SECRET}
-      GARAGE_DEFAULT_ACCESS_KEY: ${S3_ACCESS_KEY}
-      GARAGE_DEFAULT_SECRET_KEY: ${S3_SECRET_KEY}
-      GARAGE_DEFAULT_BUCKET: ${S3_BUCKET}
+      GARAGE_RPC_SECRET: "${S3_RPC_SECRET:-e53930e12f9ef99d8534f009d1d7e3cfe25e5b76d549d6fa05a8ee97d5e543bf}"
+      GARAGE_DEFAULT_ACCESS_KEY: "${S3_ACCESS_KEY:-e0640bbbdb1c5172843668f993d5afa463a41ecb431a284ccfa8d9aebac2ae61}"
+      GARAGE_DEFAULT_SECRET_KEY: "${S3_SECRET_KEY:-fbadccb5683a544d8d5829be3e97e37da4619377b76d8aeca39effbc3475101e}"
+      GARAGE_DEFAULT_BUCKET: "${S3_BUCKET:-videos}"
     command: /garage server --single-node --default-bucket
     container_name: scrappy_s3
     volumes:
@@ -37,18 +37,34 @@ services:
       dockerfile: coordinator/Dockerfile
       args:
         GO_TAGS: "postgres"
-    env_file:
-      - .env
     environment:
-      POSTGRES_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=disable"
-      COORDINATOR_PUBLIC_URL: "${COORDINATOR_PUBLIC_URL:-https://${DOMAIN}:9000}"
+      DOMAIN: "${DOMAIN:-localhost}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      ADMIN_EMAIL: "${ADMIN_EMAIL:-admin@gmail.com}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-password}"
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
+      LOG_FORMAT: "${LOG_FORMAT:-json}"
+      POSTGRES_DSN: "postgres://${POSTGRES_USER:-user}:${POSTGRES_PASSWORD:-password}@db:5432/${POSTGRES_DB:-db}?sslmode=disable"
+      COORDINATOR_PUBLIC_URL: "${COORDINATOR_PUBLIC_URL:-https://${DOMAIN:-localhost}:9000}"
       KFARM_AGENT_COORDINATOR_URL: "${KFARM_AGENT_COORDINATOR_URL:-}"
       KFARM_AGENT_S3_URL: "${KFARM_AGENT_S3_URL:-}"
       KFARM_AGENT_HTTP_PROXY: "${KFARM_AGENT_HTTP_PROXY:-}"
       KFARM_AGENT_NO_PROXY: "${KFARM_AGENT_NO_PROXY:-}"
-      S3_SERVER_URL: "${S3_SERVER_URL:-https://${DOMAIN}:9000/s3}"
+      S3_SERVER_URL: "${S3_SERVER_URL:-https://${DOMAIN:-localhost}:9000/s3}"
+      S3_ACCESS_KEY: "${S3_ACCESS_KEY:-e0640bbbdb1c5172843668f993d5afa463a41ecb431a284ccfa8d9aebac2ae61}"
+      S3_SECRET_KEY: "${S3_SECRET_KEY:-fbadccb5683a544d8d5829be3e97e37da4619377b76d8aeca39effbc3475101e}"
+      S3_REGION: "${S3_REGION:-garage}"
+      S3_BUCKET: "${S3_BUCKET:-videos}"
+      JWT_SECRET: "${JWT_SECRET:-secret}"
+      JWT_ISSUER: "${JWT_ISSUER:-issuer}"
+      ARGON2_MEMORY: "${ARGON2_MEMORY:-65536}"
+      ARGON2_ITERATIONS: "${ARGON2_ITERATIONS:-3}"
+      ARGON2_THREADS: "${ARGON2_THREADS:-2}"
+      PASSWORD_HASH_LEN: "${PASSWORD_HASH_LEN:-32}"
+      SALT_SIZE: "${SALT_SIZE:-16}"
       KFARM_AGENT_SOURCE: "/opt/kfarm-agent/main.py"
       KFARM_CA_CERT: "/opt/kfarm-certs/cert.crt"
+      KFARM_FFMPEG_SOURCE: "/opt/kfarm-tools/ffmpeg"
     container_name: scrappy_backend
     ports:
       - "8080:8080"
@@ -64,14 +80,18 @@ services:
 
   frontend:
     build: ./frontend/
-    env_file: .env
     command: sh -c "rm -rf /static/* && cp -r /app/build/. /static/"
     volumes:
       - static:/static
 
   gateway:
     build: ./nginx/
-    env_file: .env
+    environment:
+      DOMAIN: "${DOMAIN:-localhost}"
+      COORDINATOR_PUBLIC_URL: "${COORDINATOR_PUBLIC_URL:-https://${DOMAIN:-localhost}:9000}"
+      S3_SERVER_URL: "${S3_SERVER_URL:-https://${DOMAIN:-localhost}:9000/s3}"
+      KFARM_CERT_SANS: "${KFARM_CERT_SANS:-}"
+      KFARM_CERT_DIR: "${KFARM_CERT_DIR:-/etc/nginx/certs}"
     ports:
       - 9000:443
     depends_on:

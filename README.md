@@ -2,14 +2,6 @@
 
 <div align="center">
 
-```text
-+------------------------------------------------------------------+
-|                              KFARM                               |
-|        find Kinescope videos by ID range, download them,         |
-|                   and watch them in the browser                  |
-+------------------------------------------------------------------+
-```
-
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![Python](https://img.shields.io/badge/Python-3-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
@@ -91,19 +83,9 @@ cd kinescope-scrapper
 
 The GitFlic mirror is available at `https://gitflic.ru/project/llamo/kfarm` and can also be cloned with `git clone https://gitflic.ru/project/llamo/kfarm.git` or `git clone git@gitflic.ru:llamo/kfarm.git`.
 
-### 2. Configure environment variables
+### 2. Start the stack
 
-```bash
-cp .env.example .env
-```
-
-Edit `.env` before first start. Set `DOMAIN` to the IP address or DNS name that browsers and workers use to reach the gateway, for example `203.0.113.10`. Replace the sample `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `S3_RPC_SECRET` values. The file is ignored by Git.
-
-Generate fresh hex secrets with `openssl rand -hex 32` for `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `S3_RPC_SECRET`, and choose strong values for `ADMIN_PASSWORD` and `POSTGRES_PASSWORD`.
-
-`DOMAIN=localhost` is useful for a local test on one machine, but remote workers cannot resolve your `localhost`. Use a LAN or public address reachable from the workers and make sure the generated certificate covers it. If worker containers share the Compose network while you open the UI at `localhost`, keep `DOMAIN=localhost` and set `KFARM_AGENT_COORDINATOR_URL=https://gateway` so agents use the internal gateway name.
-
-### 3. Build and start the stack
+No `.env` file or certificate is required for a first run. Compose has built-in defaults and the gateway generates a self-signed certificate automatically:
 
 ```bash
 docker compose up -d --build
@@ -116,13 +98,29 @@ docker compose ps -a
 docker compose logs -f backend gateway
 ```
 
-### 4. TLS certificate and first login
+With the defaults, the UI is at `https://localhost:9000`, and the bootstrap administrator is `admin@gmail.com` with password `password`. The gateway creates `certs/cert.crt` and `certs/cert.key` on first start if they are missing. Open the address and accept the browser warning for the self-signed certificate.
 
-The gateway serves HTTPS on port `9000`. On first start, `nginx/entrypoint-cert.sh` creates a self-signed certificate at `certs/cert.crt` and `certs/cert.key` with `DOMAIN`, the hosts from `COORDINATOR_PUBLIC_URL` and `S3_SERVER_URL` when set, `localhost`, `127.0.0.1`, and `gateway` in the subject alternative names. `KFARM_CERT_SANS` replaces that list when you need custom SANs. Open `https://<DOMAIN>:9000` and accept the browser warning, or replace the pair with a trusted certificate before putting the stack into service. Certificate files in `certs/` are ignored by Git.
+### 3. Optional configuration for a real deployment
+
+For anything beyond a local test, create `.env` before the first start and set your own values. Compose reads `.env` automatically when it is present:
+
+```bash
+cp .env.example .env
+```
+
+Set `DOMAIN` to the IP address or DNS name that browsers and workers use to reach the gateway, for example `203.0.113.10`. Replace the default `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `S3_RPC_SECRET` values. The file is ignored by Git.
+
+Generate fresh hex secrets with `openssl rand -hex 32` for `JWT_SECRET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, and `S3_RPC_SECRET`, and choose strong values for `ADMIN_PASSWORD` and `POSTGRES_PASSWORD`.
+
+`DOMAIN=localhost` is useful for a local test on one machine, but remote workers cannot resolve your `localhost`. Use a LAN or public address reachable from the workers and make sure the generated certificate covers it. If worker containers share the Compose network while you open the UI at `localhost`, keep `DOMAIN=localhost` and set `KFARM_AGENT_COORDINATOR_URL=https://gateway` so agents use the internal gateway name.
+
+### 4. TLS certificate and worker CA
+
+The gateway serves HTTPS on port `9000`. On first start, `nginx/entrypoint-cert.sh` creates a self-signed certificate at `certs/cert.crt` and `certs/cert.key` with `DOMAIN`, the hosts from `COORDINATOR_PUBLIC_URL` and `S3_SERVER_URL` when set, `localhost`, `127.0.0.1`, and `gateway` in the subject alternative names. `KFARM_CERT_SANS` replaces that list when you need custom SANs. An existing certificate pair is kept as is; to use a trusted certificate, replace the pair before putting the stack into service. Certificate files in `certs/` are ignored by Git.
 
 The backend mounts `certs/` and copies `certs/cert.crt` to each worker as its CA bundle during provisioning. Finalize the certificate before registering workers; workers provisioned earlier keep the old CA file until it is replaced on the host or the worker is registered again.
 
-Sign in with the `ADMIN_EMAIL` and `ADMIN_PASSWORD` values from `.env`. The bootstrap administrator is created on first start if the account is not already present.
+Sign in with the `ADMIN_EMAIL` and `ADMIN_PASSWORD` values from `.env`, or the defaults `admin@gmail.com` and `password` when no `.env` is present. The bootstrap administrator is created on first start if the account is not already present.
 
 ### 5. Add a worker
 
@@ -235,7 +233,7 @@ curl -sk -X POST "$BASE/api/jobs" \
 
 ## Configuration
 
-Copy `.env.example` to `.env` and edit the values there. Compose also sets internal paths (`KFARM_AGENT_SOURCE`, `KFARM_CA_CERT`, and `KFARM_FFMPEG_SOURCE`) and builds `POSTGRES_DSN` from the database variables; override them only for a custom deployment.
+`.env` is optional: `docker-compose.yml` provides defaults for every listed variable, so `docker compose up -d --build` works in a clean checkout. To customize a deployment, copy `.env.example` to `.env` and edit the values there. Compose also sets internal paths (`KFARM_AGENT_SOURCE`, `KFARM_CA_CERT`, and `KFARM_FFMPEG_SOURCE`) and builds `POSTGRES_DSN` from the database variables; override them only for a custom deployment.
 
 | Variable | Purpose |
 | --- | --- |
@@ -247,9 +245,9 @@ Copy `.env.example` to `.env` and edit the values there. Compose also sets inter
 | `KFARM_AGENT_COORDINATOR_URL` | Optional override for the coordinator URL in worker `agent.env`; takes precedence over `COORDINATOR_PUBLIC_URL`. Use it when workers reach the coordinator through another name, for example `https://gateway` on the Compose network. |
 | `KFARM_AGENT_S3_URL` | Optional S3 endpoint handed to workers for uploads; defaults to `S3_SERVER_URL`. |
 | `S3_SERVER_URL` | Optional S3 endpoint used for presigning; defaults to `https://${DOMAIN}:9000/s3`. |
-| `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_RPC_SECRET` | Garage access keys and RPC secret. Replace the sample values in `.env.example`. |
+| `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `S3_RPC_SECRET` | Garage access keys and RPC secret. Compose uses the sample values from `.env.example` by default; replace them for a real deployment. |
 | `S3_REGION`, `S3_BUCKET` | S3 region and bucket for video and preview objects. |
-| `JWT_SECRET`, `JWT_ISSUER` | Signing secret and issuer for user JWT access and refresh tokens. |
+| `JWT_SECRET`, `JWT_ISSUER` | Signing secret and issuer for user JWT access and refresh tokens. Replace the default secret for a real deployment. |
 | `ARGON2_MEMORY`, `ARGON2_ITERATIONS`, `ARGON2_THREADS` | Argon2id cost settings for password hashing. |
 | `PASSWORD_HASH_LEN`, `SALT_SIZE` | Password hash and salt sizes in bytes. |
 | `LOG_LEVEL`, `LOG_FORMAT` | `debug`, `info`, `warn`, or `error`, and `json` or text logging. |
@@ -331,9 +329,3 @@ kinescope-scrapper/
 ## License
 
 KFARM is distributed under the MIT License. See [`LICENSE`](LICENSE) for details.
-
-<div align="center">
-
-[GitHub](https://github.com/LammoGit/kinescope-scrapper) | [GitFlic](https://gitflic.ru/project/llamo/kfarm)
-
-</div>
