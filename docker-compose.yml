@@ -41,6 +41,14 @@ services:
       - .env
     environment:
       POSTGRES_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?sslmode=disable"
+      COORDINATOR_PUBLIC_URL: "${COORDINATOR_PUBLIC_URL:-https://${DOMAIN}:9000}"
+      KFARM_AGENT_COORDINATOR_URL: "${KFARM_AGENT_COORDINATOR_URL:-}"
+      KFARM_AGENT_S3_URL: "${KFARM_AGENT_S3_URL:-}"
+      KFARM_AGENT_HTTP_PROXY: "${KFARM_AGENT_HTTP_PROXY:-}"
+      KFARM_AGENT_NO_PROXY: "${KFARM_AGENT_NO_PROXY:-}"
+      S3_SERVER_URL: "${S3_SERVER_URL:-https://${DOMAIN}:9000/s3}"
+      KFARM_AGENT_SOURCE: "/opt/kfarm-agent/main.py"
+      KFARM_CA_CERT: "/opt/kfarm-certs/cert.crt"
     container_name: scrappy_backend
     ports:
       - "8080:8080"
@@ -50,12 +58,14 @@ services:
         condition: service_healthy
     volumes:
       - keys:/keys
+      - ./agent:/opt/kfarm-agent:ro
+      - ./certs:/opt/kfarm-certs:ro
     restart: always
 
   frontend:
     build: ./frontend/
     env_file: .env
-    command: cp -r /app/build/. /static/
+    command: sh -c "rm -rf /static/* && cp -r /app/build/. /static/"
     volumes:
       - static:/static
 
@@ -65,13 +75,15 @@ services:
     ports:
       - 9000:443
     depends_on:
-      - backend
-      - frontend
-      - s3
+      backend:
+        condition: service_started
+      frontend:
+        condition: service_completed_successfully
+      s3:
+        condition: service_started
     volumes:
       - static:/static
-      - ./cert.crt:/etc/nginx/cert.crt
-      - ./cert.key:/etc/nginx/cert.key
+      - ./certs:/etc/nginx/certs
 
 volumes:
   postgres_data:

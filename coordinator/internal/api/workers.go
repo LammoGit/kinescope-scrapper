@@ -5,15 +5,14 @@ import (
 	"coordinator/internal/app"
 	"coordinator/internal/domain"
 	"coordinator/internal/utility"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"path/filepath"
-	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -35,10 +34,11 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			Host           string `json:"host" form:"host" binding:"required"`
 			SSHPort        uint16 `json:"ssh_port" form:"ssh_port" binding:"required,port"`
 			SSHUser        string `json:"ssh_user" form:"ssh_user" binding:"required"`
-			SSHPassword    string `json:"ssh_password" form:"ssh_password" binding:"omitempty"`
+			SSHPassword    string `json:"ssh_password" form:"ssh_password"`
+			SSHKey         string `json:"ssh_key" form:"ssh_key"`
 			Threads        int    `json:"threads" form:"threads" binding:"required,gt=0"`
-			StoragePath    string `json:"storage_path" form:"storage_path" binding:"required,filepath"`
-			MinFreeSpaceGB int    `json:"min_free_space_gb" form:"min_free_space_gb" binding:"required,min=0"`
+			StoragePath    string `json:"storage_path" form:"storage_path" binding:"required"`
+			MinFreeSpaceGB int    `json:"min_free_space_gb" form:"min_free_space_gb" binding:"gte=0"`
 		}
 
 		if err := c.ShouldBindJSON(&payload); err != nil {
@@ -46,32 +46,20 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			utility.SendBindingError(c, err)
 			return
 		}
-
-		// Generating filename for a new ssh key
-		safeName := regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(payload.Name, "_")
-		safeName = strings.Trim(safeName, "_")
-		if safeName == "" {
-			safeName = "worker"
-		}
-		fileName := fmt.Sprintf("%s_%d.pem", safeName, time.Now().UnixNano())
-		sshKey := filepath.Join("/keys", fileName)
-
-		slog.Info("Starting provisioning")
-		ctx := c.Request.Context()
-		pubKey, err := app.Provisioning.Setup(
-			ctx,
-			payload.Host,
-			payload.SSHPort,
-			payload.SSHUser,
-			payload.SSHPassword,
-			sshKey,
-		)
-		if err != nil {
-			utility.SendError(c, err)
+		if payload.SSHPassword == "" && payload.SSHKey == "" {
+			utility.SendError(c, utility.NewValidationError("either ssh_password or ssh_key must be provided"))
 			return
 		}
 
-		slog.Info("Creating new worker")
+		pubKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			slog.Error("Failed to generate the worker signing key", "error", err)
+			utility.SendError(c, utility.NewInternalError("failed to generate the worker signing key"))
+			return
+		}
+
+		ctx := c.Request.Context()
+		slog.Info("Creating new worker record", "host", payload.Host)
 		worker, err := app.Worker.CreateWorker(
 			ctx,
 			domain.WorkerConfig{
@@ -79,7 +67,6 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 				Host:           payload.Host,
 				SSHPort:        payload.SSHPort,
 				SSHUser:        payload.SSHUser,
-				SSHKey:         sshKey,
 				Threads:        payload.Threads,
 				StoragePath:    payload.StoragePath,
 				MinFreeSpaceGB: payload.MinFreeSpaceGB,
@@ -88,6 +75,39 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		)
 		if err != nil {
 			utility.SendError(c, err)
+			return
+		}
+
+		slog.Info("Starting Ansible provisioning", "workerID", worker.ID, "host", payload.Host)
+		managedKey, storagePath, err := app.Provisioning.Setup(
+			ctx,
+			worker,
+			privateKey.Seed(),
+			payload.SSHPassword,
+			payload.SSHKey,
+		)
+		if err != nil {
+			slog.Error("Provisioning failed, rolling back the worker", "workerID", worker.ID, "error", err)
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			deleteErr := app.Worker.DeleteWorkerByID(rollbackCtx, worker.ID)
+			cancel()
+			if deleteErr != nil {
+				slog.Error("Failed to roll back the worker", "workerID", worker.ID, "error", deleteErr)
+			}
+			utility.SendError(c, err)
+			return
+		}
+
+		worker.Config.SSHKey = managedKey
+		if storagePath != "" {
+			worker.Config.StoragePath = storagePath
+		}
+		persistCtx, persistCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		persistErr := app.Worker.ReplaceWorkerByID(persistCtx, worker)
+		persistCancel()
+		if persistErr != nil {
+			slog.Error("Failed to store the managed SSH key path", "workerID", worker.ID, "error", persistErr)
+			utility.SendError(c, persistErr)
 			return
 		}
 
@@ -100,20 +120,35 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		workerID := c.GetInt("workerID")
 
 		var payload struct {
-			Metrics *domain.Metrics `json:"metrics" form:"metrics"`
+			Metrics *domain.Metrics `json:"metrics"`
+			Version string          `json:"version"`
 		}
 
-		if err := c.ShouldBind(&payload); err != nil && !errors.Is(err, io.EOF) {
+		if err := json.NewDecoder(c.Request.Body).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
 			utility.SendBindingError(c, err)
 			return
 		}
 
 		ctx := c.Request.Context()
+		rangeLost := false
 		if payload.Metrics != nil {
 			err := app.Telemetry.AddWorkerMetricsByID(ctx, workerID, *payload.Metrics)
 			if err != nil {
 				utility.SendError(c, err)
 				return
+			}
+			if payload.Metrics.RangeID > 0 && payload.Metrics.NextID > 0 {
+				if err := app.Job.AdvanceRange(ctx, workerID, payload.Metrics.RangeID, payload.Metrics.NextID); err != nil {
+					if errors.Is(err, domain.ErrRangeReleased) {
+						rangeLost = true
+					}
+					slog.Warn("Worker checkpoint was rejected",
+						"workerID", workerID,
+						"rangeID", payload.Metrics.RangeID,
+						"nextID", payload.Metrics.NextID,
+						"error", err,
+					)
+				}
 			}
 		}
 
@@ -123,7 +158,30 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			return
 		}
 
-		c.Status(http.StatusOK)
+		if err := app.Worker.TouchWorker(ctx, workerID); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		if err := app.Worker.SetWorkerVersion(ctx, workerID, payload.Version); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		response := gin.H{}
+		if rangeLost {
+			response["range_lost"] = true
+		}
+		// Paused/stopped download jobs may still be transferring on the worker.
+		// Tell it to abort those files on this heartbeat.
+		if cancelled, err := app.Job.CancelledDownloadVideos(ctx, workerID); err == nil && len(cancelled) > 0 {
+			response["cancel_videos"] = cancelled
+		}
+		if len(response) == 0 {
+			c.Status(http.StatusOK)
+			return
+		}
+		c.JSON(http.StatusOK, response)
 	})
 
 	// Lease an available range
@@ -156,7 +214,7 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		workerID := c.GetInt("workerID")
 
 		var payload domain.Metrics
-		if err := c.ShouldBindJSON(&payload); err != nil {
+		if err := json.NewDecoder(c.Request.Body).Decode(&payload); err != nil {
 			utility.SendBindingError(c, err)
 			return
 		}
@@ -166,6 +224,16 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		if err != nil {
 			utility.SendError(c, err)
 			return
+		}
+		if payload.RangeID > 0 && payload.NextID > 0 {
+			if err := app.Job.AdvanceRange(ctx, workerID, payload.RangeID, payload.NextID); err != nil {
+				slog.Warn("Worker checkpoint was rejected",
+					"workerID", workerID,
+					"rangeID", payload.RangeID,
+					"nextID", payload.NextID,
+					"error", err,
+				)
+			}
 		}
 
 		c.Status(http.StatusOK)
@@ -175,20 +243,271 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 	worker.POST("/:workerId/complete", func(c *gin.Context) {
 		workerID := c.GetInt("workerID")
 
-		var payload domain.Metrics
+		var payload struct {
+			RangeID int             `json:"range_id"`
+			Metrics *domain.Metrics `json:"metrics"`
+		}
+		if err := json.NewDecoder(c.Request.Body).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
+			utility.SendBindingError(c, err)
+			return
+		}
+		if payload.RangeID <= 0 {
+			utility.SendError(c, utility.NewValidationError("range_id must be a positive integer"))
+			return
+		}
+
+		ctx := c.Request.Context()
+		if payload.Metrics != nil {
+			if err := app.Telemetry.AddWorkerMetricsByID(ctx, workerID, *payload.Metrics); err != nil {
+				utility.SendError(c, err)
+				return
+			}
+		}
+
+		if err := app.Job.WorkerCompleted(ctx, workerID, payload.RangeID); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		c.Status(http.StatusOK)
+	})
+
+	// Lease the next unit of work, either a parse range or one download item
+	worker.POST("/:workerId/next", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+
+		work, err := app.Job.NextWork(ctx, workerID)
+		if err != nil {
+			switch {
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+				c.Status(http.StatusNoContent)
+			default:
+				utility.SendError(c, err)
+			}
+			return
+		}
+
+		c.JSON(http.StatusOK, work)
+	})
+
+	// Lease only a pending download item. The agent runs this dispatcher in a
+	// separate thread so downloads continue while a parse range is running.
+	worker.POST("/:workerId/next/download", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+		defer cancel()
+
+		work, ok, err := app.Job.NextDownload(ctx, workerID)
+		if err != nil {
+			switch {
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+				c.Status(http.StatusNoContent)
+			default:
+				utility.SendError(c, err)
+			}
+			return
+		}
+		if !ok {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		c.JSON(http.StatusOK, work)
+	})
+
+	// Lease only a parse range for the main agent loop
+	worker.POST("/:workerId/next/range", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+
+		work, err := app.Job.NextRange(ctx, workerID)
+		if err != nil {
+			switch {
+			case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+				c.Status(http.StatusNoContent)
+			default:
+				utility.SendError(c, err)
+			}
+			return
+		}
+		c.JSON(http.StatusOK, work)
+	})
+
+	// Store metadata of a newly discovered Kinescope video
+	worker.POST("/:workerId/videos", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+
+		var payload struct {
+			JobID       int    `json:"job_id"`
+			Title       string `json:"title"`
+			SourceURL   string `json:"source_url"`
+			DownloadURL string `json:"download_url"`
+		}
+		if err := c.ShouldBindJSON(&payload); err != nil {
+			utility.SendBindingError(c, err)
+			return
+		}
+		if payload.JobID <= 0 || payload.Title == "" || payload.SourceURL == "" || payload.DownloadURL == "" {
+			utility.SendError(c, utility.NewValidationError("job_id, title, source_url and download_url are required"))
+			return
+		}
+
+		ctx := c.Request.Context()
+		if _, err := app.Job.GetJobByID(ctx, payload.JobID); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		video, created, err := app.Video.RegisterDiscovered(
+			ctx, payload.JobID, payload.Title, payload.SourceURL, payload.DownloadURL,
+		)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		if created {
+			if err := app.Job.RecordFound(ctx, payload.JobID); err != nil {
+				utility.SendError(c, err)
+				return
+			}
+		}
+		// Every new find is queued for download. This also covers videos that
+		// were recorded by an earlier run but never stored, and videos whose
+		// previous download attempt failed.
+		if _, err := app.Job.EnsureDownload(ctx, video); err != nil {
+			slog.Error("Failed to enqueue the discovered video for download",
+				"videoID", video.ID, "jobID", payload.JobID, "error", err)
+		}
+
+		slog.Info("Worker discovered video", "workerID", workerID, "jobID", payload.JobID, "videoID", video.ID, "created", created)
+		c.JSON(http.StatusCreated, video)
+	})
+
+	// Release download items left in "downloading" by a previous agent process
+	worker.POST("/:workerId/downloads/reset", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		reset, err := app.Job.ResetWorkerDownloads(c.Request.Context(), workerID)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"reset": reset})
+	})
+
+	// Publish an uploaded video object
+	// Report live byte progress for an item while it is downloading
+	worker.POST("/:workerId/videos/:videoId/progress", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		videoID, err := strconv.Atoi(c.Param("videoId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidVideoID)
+			return
+		}
+		var payload struct {
+			Bytes int `json:"bytes"`
+			Speed int `json:"speed"`
+		}
+		if err := c.ShouldBindJSON(&payload); err != nil {
+			utility.SendBindingError(c, err)
+			return
+		}
+		if err := app.Job.ReportDownloadProgress(c.Request.Context(), workerID, videoID, payload.Bytes, payload.Speed); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+
+	worker.POST("/:workerId/videos/:videoId/complete", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		videoID, err := strconv.Atoi(c.Param("videoId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidVideoID)
+			return
+		}
+
+		var payload struct {
+			FileSize  int    `json:"file_size"`
+			MimeType  string `json:"mime_type"`
+			Checksum  string `json:"checksum"`
+			LocalPath string `json:"local_path"`
+			Thumbnail bool   `json:"thumbnail"`
+		}
+		if err := c.ShouldBindJSON(&payload); err != nil {
+			utility.SendBindingError(c, err)
+			return
+		}
+		if payload.FileSize <= 0 || payload.MimeType == "" || payload.Checksum == "" {
+			utility.SendError(c, utility.NewValidationError("file_size, mime_type and checksum are required"))
+			return
+		}
+
+		ctx := c.Request.Context()
+		worker, err := app.Worker.GetWorkerByID(ctx, workerID)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		thumbnailKey := ""
+		if payload.Thumbnail {
+			_, thumbnailKey = app.Video.ThumbnailStorageKey(videoID)
+		}
+
+		video, err := app.Video.CompleteDownload(
+			ctx, worker.Config.Name, videoID, payload.FileSize,
+			payload.MimeType, payload.Checksum, payload.LocalPath, thumbnailKey,
+		)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		if err := app.Job.CompleteDownloadItem(ctx, workerID, videoID, payload.FileSize); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		c.JSON(http.StatusOK, video)
+	})
+
+	// Mark a video download as failed
+	worker.POST("/:workerId/videos/:videoId/fail", func(c *gin.Context) {
+		workerID := c.GetInt("workerID")
+		videoID, err := strconv.Atoi(c.Param("videoId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidVideoID)
+			return
+		}
+
+		var payload struct {
+			ErrorMessage string `json:"error_message"`
+			Missing      bool   `json:"missing"`
+		}
 		if err := c.ShouldBindJSON(&payload); err != nil {
 			utility.SendBindingError(c, err)
 			return
 		}
 
 		ctx := c.Request.Context()
-		err := app.Telemetry.AddWorkerMetricsByID(ctx, workerID, payload)
-		if err != nil {
+		if payload.Missing {
+			if err := app.Video.MarkDownloadMissing(ctx, videoID); err != nil {
+				utility.SendError(c, err)
+				return
+			}
+			if err := app.Job.SkipDownloadItem(ctx, workerID, videoID, payload.ErrorMessage); err != nil {
+				utility.SendError(c, err)
+				return
+			}
+			c.Status(http.StatusOK)
+			return
+		}
+		if err := app.Video.MarkDownloadFailed(ctx, videoID); err != nil {
 			utility.SendError(c, err)
 			return
 		}
-
-		if err := app.Job.WorkerCompleted(ctx, workerID, payload.RangeID); err != nil {
+		if err := app.Job.FailDownloadItem(ctx, workerID, videoID, payload.ErrorMessage); err != nil {
 			utility.SendError(c, err)
 			return
 		}
@@ -286,6 +605,58 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		c.JSON(http.StatusOK, worker)
 	})
 
+	// Restart a worker's agent
+	user.POST("/:workerId/restart", func(c *gin.Context) {
+		workerID, err := strconv.Atoi(c.Param("workerId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidWorkerID)
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		worker, err := app.Worker.GetWorkerByID(ctx, workerID)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		if err := app.Provisioning.Restart(ctx, worker); err != nil {
+			// A failed restart must never leave a phantom online server. If the
+			// agent is actually alive its next heartbeat will restore it to idle.
+			failCtx, failCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = app.Worker.SetWorkerStatus(failCtx, workerID, domain.WorkerStatusOff)
+			failCancel()
+			utility.SendError(c, err)
+			return
+		}
+		worker, err = app.Worker.GetWorkerByID(ctx, workerID)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		slog.Info("Worker restart requested", "workerID", workerID)
+		c.JSON(http.StatusOK, worker)
+	})
+
+	// Upgrade a worker's agent
+	user.POST("/:workerId/upgrade", func(c *gin.Context) {
+		workerID, err := strconv.Atoi(c.Param("workerId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidWorkerID)
+			return
+		}
+
+		worker, err := app.Worker.SetWorkerStatus(c.Request.Context(), workerID, domain.WorkerStatusUpgrading)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		slog.Info("Worker upgrade requested", "workerID", workerID)
+		c.JSON(http.StatusOK, worker)
+	})
+
 	// Delete a worker
 	user.DELETE("/:workerId", func(c *gin.Context) {
 		workerID, err := strconv.Atoi(c.Param("workerId"))
@@ -322,7 +693,8 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 		c.JSON(http.StatusOK, metrics)
 	})
 
-	// Get upload link for video download
+	// Get upload link for video download. The same route issues a link for the
+	// first-frame preview when the thumbnail flag is set.
 	worker.POST("/:workerId/upload/:resourceId", func(c *gin.Context) {
 		resourceID, err := strconv.Atoi(c.Param("resourceId"))
 		if err != nil {
@@ -330,7 +702,12 @@ func LoadWorkersRouter(router gin.IRouter, app *app.App) {
 			return
 		}
 
-		link, err := app.Video.UploadLink(resourceID)
+		var link string
+		if c.Query("thumbnail") == "1" {
+			link, err = app.Video.ThumbnailUploadLink(resourceID)
+		} else {
+			link, err = app.Video.UploadLink(resourceID)
+		}
 		if err != nil {
 			utility.SendError(c, err)
 			return

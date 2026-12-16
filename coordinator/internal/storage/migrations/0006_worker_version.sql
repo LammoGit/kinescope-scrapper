@@ -1,0 +1,1 @@
+ALTER TABLE workers ADD COLUMN IF NOT EXISTS version text NOT NULL DEFAULT '';

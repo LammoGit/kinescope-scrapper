@@ -2,7 +2,9 @@ package api
 
 import (
 	"coordinator/internal/app"
+	"coordinator/internal/domain"
 	"coordinator/internal/utility"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -17,6 +19,8 @@ var (
 )
 
 func LoadServiceRouter(router gin.IRouter, app *app.App) {
+	manage := router.Group("", bearerAuthMiddleware(app, domain.UserRoleOperator, domain.UserRoleAdministrator))
+
 	router.GET("/search", func(c *gin.Context) {
 		var queries struct {
 			Query  string `form:"q" binding:"required"`
@@ -85,6 +89,23 @@ func LoadServiceRouter(router gin.IRouter, app *app.App) {
 		})
 	})
 
+	// Redirect to the first-frame preview stored next to the video
+	router.GET("/video/:videoId/thumbnail", func(c *gin.Context) {
+		videoID, err := strconv.Atoi(c.Param("videoId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidVideoID)
+			return
+		}
+
+		link, err := app.Video.ThumbnailLink(c.Request.Context(), videoID)
+		if err != nil {
+			utility.SendError(c, err)
+			return
+		}
+
+		c.Redirect(http.StatusTemporaryRedirect, link)
+	})
+
 	router.GET("/video/:videoId/recommended", func(c *gin.Context) {
 		videoID, err := strconv.Atoi(c.Param("videoId"))
 		if err != nil {
@@ -112,5 +133,47 @@ func LoadServiceRouter(router gin.IRouter, app *app.App) {
 			"items":    videos,
 			"quantity": len(videos),
 		})
+	})
+
+	// Delete a video
+	manage.DELETE("/video/:videoId", func(c *gin.Context) {
+		videoID, err := strconv.Atoi(c.Param("videoId"))
+		if err != nil {
+			utility.SendError(c, ErrInvalidVideoID)
+			return
+		}
+
+		if err := app.Video.DeleteVideo(c.Request.Context(), videoID); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		if err := app.Job.RemoveVideoItems(c.Request.Context(), []int{videoID}); err != nil {
+			slog.Warn("Could not remove deleted video from download jobs", "videoID", videoID, "error", err)
+		}
+
+		slog.Info("Video deleted", "videoID", videoID)
+		c.Status(http.StatusNoContent)
+	})
+
+	// Delete several videos at once
+	manage.POST("/videos/delete", func(c *gin.Context) {
+		var payload struct {
+			IDs []int `json:"ids" form:"ids" binding:"required,min=1"`
+		}
+		if err := c.ShouldBindJSON(&payload); err != nil {
+			utility.SendBindingError(c, err)
+			return
+		}
+
+		if err := app.Video.DeleteVideos(c.Request.Context(), payload.IDs); err != nil {
+			utility.SendError(c, err)
+			return
+		}
+		if err := app.Job.RemoveVideoItems(c.Request.Context(), payload.IDs); err != nil {
+			slog.Warn("Could not remove deleted videos from download jobs", "count", len(payload.IDs), "error", err)
+		}
+
+		slog.Info("Videos deleted", "count", len(payload.IDs))
+		c.Status(http.StatusNoContent)
 	})
 }

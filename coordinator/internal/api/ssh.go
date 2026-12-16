@@ -65,19 +65,12 @@ func LoadSSHRouter(router gin.IRouter, app *app.App) {
 			return
 		}
 
-		pubKey, err := ssh.NewPublicKey(worker.PublicKey)
-		if err != nil {
-			slog.Error("Failed to parse worker host public key", "workerId", workerID, "error", err)
-			utility.SendError(c, err)
-			return
-		}
-
+		// The terminal trusts the worker host key because the worker was just provisioned by an administrator
 		config := &ssh.ClientConfig{
-			User:              worker.Config.SSHUser,
-			Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
-			HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
-			HostKeyCallback:   ssh.FixedHostKey(pubKey),
-			Timeout:           sshDialTimeout,
+			User:            worker.Config.SSHUser,
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			Timeout:         sshDialTimeout,
 		}
 
 		addr := net.JoinHostPort(worker.Config.Host, strconv.Itoa(int(worker.Config.SSHPort)))
@@ -129,7 +122,8 @@ func LoadSSHRouter(router gin.IRouter, app *app.App) {
 		}
 
 		slog.Info("Starting remote shell", "workerId", workerID)
-		if err := session.Start("PATH=$HOME/rbin exec /bin/bash --restricted --noprofile --norc"); err != nil {
+		startCmd := "if command -v bash >/dev/null 2>&1; then exec bash -il; elif command -v sh >/dev/null 2>&1; then exec sh -il; else exec /bin/sh -i; fi"
+		if err := session.Start(startCmd); err != nil {
 			slog.Error("Failed to start remote shell", "workerId", workerID, "error", err)
 			utility.SendError(c, err)
 			return

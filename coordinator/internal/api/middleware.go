@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/yaronf/httpsign"
@@ -114,9 +115,15 @@ func signatureAuthMiddleware(app *app.App) gin.HandlerFunc {
 			return
 		}
 
+		// Remote workers may run with slightly skewed clocks (minimal
+		// containers without NTP drift by tens of seconds). Allow a bounded
+		// window instead of the 10s/2s defaults so valid agents can connect.
+		verifyConfig := httpsign.NewVerifyConfig().
+			SetNotOlderThan(5 * time.Minute).
+			SetNotNewerThan(5 * time.Minute)
 		verifier, err := httpsign.NewEd25519Verifier(
 			pubKey,
-			httpsign.NewVerifyConfig(),
+			verifyConfig,
 			httpsign.Headers("@method", "@target-uri", "content-digest", "content-type"),
 		)
 		if err != nil {
@@ -124,7 +131,28 @@ func signatureAuthMiddleware(app *app.App) gin.HandlerFunc {
 			return
 		}
 
-		msg, err := httpsign.NewMessage(httpsign.NewMessageConfig().WithRequest(c.Request))
+		scheme := c.GetHeader("X-Forwarded-Proto")
+		if scheme == "" {
+			scheme = "http"
+			if c.Request.TLS != nil {
+				scheme = "https"
+			}
+		}
+		authority := c.GetHeader("X-Forwarded-Host")
+		if authority == "" {
+			authority = c.Request.Host
+		}
+
+		msg, err := httpsign.NewMessage(
+			httpsign.NewMessageConfig().
+				WithMethod(c.Request.Method).
+				WithURL(c.Request.URL).
+				WithHeaders(c.Request.Header).
+				WithTrailers(c.Request.Trailer).
+				WithBody(&c.Request.Body).
+				WithAuthority(authority).
+				WithScheme(scheme),
+		)
 		if err != nil {
 			c.AbortWithError(http.StatusBadRequest, err)
 			return

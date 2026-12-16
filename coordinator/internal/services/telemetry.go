@@ -7,6 +7,7 @@ import (
 	"coordinator/internal/utility"
 	"coordinator/pkg/sse"
 	"fmt"
+	"time"
 )
 
 // Errors
@@ -51,6 +52,7 @@ func (s *TelemetryService) GetJobMetricsByID(ctx context.Context, id int) (domai
 // AddWorkerMetricsByID stores a metrics for a worker and publishes it
 func (s *TelemetryService) AddWorkerMetricsByID(ctx context.Context, id int, metrics domain.Metrics) error {
 	metrics.WorkerID = id
+	metrics.UpdatedAt = time.Now()
 	if err := s.storage.SaveMetrics(ctx, metrics); err != nil {
 		return err
 	}

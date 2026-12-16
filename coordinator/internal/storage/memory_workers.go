@@ -57,6 +57,24 @@ func (wr *WorkerRepository) SaveWorker(ctx context.Context, worker *domain.Worke
 	return nil
 }
 
+// UpdateWorkerStatus changes only the status field of a worker
+func (wr *WorkerRepository) UpdateWorkerStatus(ctx context.Context, workerID int, status string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	wr.mu.Lock()
+	defer wr.mu.Unlock()
+
+	worker, ok := wr.workers[workerID]
+	if !ok {
+		return ErrWorkerNotFoundByID
+	}
+	worker.Status = status
+	wr.workers[workerID] = worker
+	return nil
+}
+
 // GetWorkerByID returns a copy of a worker by its identifier
 func (wr *WorkerRepository) GetWorkerByID(ctx context.Context, workerID int) (domain.Worker, error) {
 	if err := ctx.Err(); err != nil {

@@ -51,7 +51,7 @@ func NewHub() *Hub {
 		reg:              make(chan sub),
 		unreg:            make(chan uuid.UUID),
 		pub:              make(chan pubMsg, 512),
-		msgChannelSize:   16,
+		msgChannelSize:   64,
 		retryInterval:    3000,
 		keepaliveInteval: 20 * time.Second,
 		done:             make(chan struct{}),

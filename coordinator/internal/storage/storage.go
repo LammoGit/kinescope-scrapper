@@ -12,5 +12,6 @@ type Storage interface {
 	domain.IEventRepository
 	domain.IUserRepository
 	domain.ITelemetryRepository
+	domain.ISavedViewRepository
 	Shutdown(ctx context.Context) error
 }

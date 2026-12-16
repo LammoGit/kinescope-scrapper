@@ -34,14 +34,32 @@ func NewJobRepository() *JobRepository {
 // It's assumed that lock is already taken.
 func (jr *JobRepository) rangeTaken(id int, from, to int) bool {
 	for _, j := range jr.jobs {
-		if j.Config.Range.From <= from && from <= j.Config.Range.To {
-			return j.ID != id
+		if j.ID == id || j.IsDownload() || jobRangeReleased(j.Status) {
+			continue
 		}
-		if j.Config.Range.From <= to && to <= j.Config.Range.To {
-			return j.ID != id
+		if rangesOverlap(from, to, j.Config.Range.From, j.Config.Range.To) {
+			return true
 		}
 	}
 	return false
+}
+
+// jobRangeReleased reports whether a job no longer holds its identifier range
+func jobRangeReleased(status string) bool {
+	return status == domain.JobStatusCompleted || status == domain.JobStatusStopped || status == domain.JobStatusFailed
+}
+
+// rangesOverlap reports whether two inclusive ranges intersect, zero upper bound means open
+func rangesOverlap(from, to, otherFrom, otherTo int) bool {
+	return from <= openUpper(otherTo) && otherFrom <= openUpper(to)
+}
+
+// openUpper substitutes an open upper bound with the largest platform integer
+func openUpper(to int) int {
+	if to > 0 {
+		return to
+	}
+	return int(^uint(0) >> 1)
 }
 
 // SaveJob adds new job if id is 0 and updates otherwise.
@@ -55,7 +73,7 @@ func (jr *JobRepository) SaveJob(ctx context.Context, job *domain.Job) error {
 
 	// Insert
 	if job.ID == 0 {
-		if jr.rangeTaken(0, job.Config.Range.From, job.Config.Range.To) {
+		if !job.IsDownload() && jr.rangeTaken(0, job.Config.Range.From, job.Config.Range.To) {
 			return domain.ErrRangeIsTaken
 		}
 
@@ -64,12 +82,18 @@ func (jr *JobRepository) SaveJob(ctx context.Context, job *domain.Job) error {
 		if job.Config.Name == "" {
 			job.Config.Name = fmt.Sprintf("job-%d", job.ID)
 		}
+		if job.Config.Type == "" {
+			job.Config.Type = domain.JobTypeParse
+		}
+		if job.CreatedAt.IsZero() {
+			job.CreatedAt = time.Now()
+		}
 		jr.jobs[job.ID] = job.Clone()
 		return nil
 	}
 
 	// Update
-	if jr.rangeTaken(job.ID, job.Config.Range.From, job.Config.Range.To) {
+	if !job.IsDownload() && jr.rangeTaken(job.ID, job.Config.Range.From, job.Config.Range.To) {
 		return domain.ErrRangeIsTaken
 	}
 	if _, ok := jr.jobs[job.ID]; !ok {
@@ -160,7 +184,6 @@ func (jr *JobRepository) SaveRange(ctx context.Context, rangeBlock *domain.Range
 			rangeBlock.Status = domain.JobStatusCreated
 		}
 		rangeBlock.UpdatedAt = now
-		rangeBlock.LeasedBy = 0
 		if err := job.AddRange(rangeBlock.Clone()); err != nil {
 			return err
 		}
