@@ -326,14 +326,18 @@ if [ -f /opt/kfarm/agent.py ]; then
     echo "KFARM agent uses systemd and requires root or passwordless sudo" >&2
     exit 1
   fi
-  pkill -f '/opt/kfarm/agent[.]py' 2>/dev/null || true
+  pkill -f '/opt/kfarm/agent[.]py' 2>/dev/null || sudo -n pkill -f '/opt/kfarm/agent[.]py' 2>/dev/null || true
   sleep 1
-  pkill -9 -f '/opt/kfarm/agent[.]py' 2>/dev/null || true
+  pkill -9 -f '/opt/kfarm/agent[.]py' 2>/dev/null || sudo -n pkill -9 -f '/opt/kfarm/agent[.]py' 2>/dev/null || true
   cd /opt/kfarm
   set -a
   . /opt/kfarm/agent.env
   set +a
-  nohup /usr/bin/python3 /opt/kfarm/agent.py >> /opt/kfarm/agent.log 2>&1 < /dev/null &
+  LOG=/opt/kfarm/agent.log
+  if [ -e "$LOG" ] && [ ! -w "$LOG" ]; then
+    LOG=/opt/kfarm/agent-restart.log
+  fi
+  nohup /usr/bin/python3 /opt/kfarm/agent.py >> "$LOG" 2>&1 < /dev/null &
   exit 0
 fi
 echo "KFARM agent is not installed on the worker" >&2
@@ -343,9 +347,14 @@ exit 1
 		output []byte
 		err    error
 	}
+	// Feed the script over stdin instead of passing it as the remote command.
+	// pkill -f matches full command lines, so a script embedded in `sh -c`
+	// would match its own start command (`.../agent.py`) and terminate the
+	// SSH session with SIGTERM before the agent can be restarted.
+	session.Stdin = strings.NewReader(script)
 	done := make(chan result, 1)
 	go func() {
-		output, err := session.CombinedOutput(script)
+		output, err := session.CombinedOutput("sh -s")
 		done <- result{output: output, err: err}
 	}()
 	select {
@@ -822,6 +831,14 @@ User=` + worker.Config.SSHUser + `
 WantedBy=multi-user.target
 `
 
+	startBecome := ""
+	if worker.Config.SSHUser != "root" {
+		// The playbook escalates to root for installation. The fallback
+		// nohup agent must still run as the SSH user, both for file
+		// permissions and so the restart endpoint can manage it.
+		startBecome = "\n      become_user: " + quote(worker.Config.SSHUser)
+	}
+
 	return `---
 - name: Provision the KFARM worker agent
   hosts: all
@@ -904,7 +921,14 @@ WantedBy=multi-user.target
       changed_when: false
       when: not kfarm_systemd.stat.exists
 
-    - name: Start the agent without systemd
+    - name: Ensure the agent log is writable
+      file:
+        path: /opt/kfarm/agent.log
+        state: touch
+        owner: ` + quote(worker.Config.SSHUser) + `
+        mode: "0640"
+
+    - name: Start the agent without systemd` + startBecome + `
       shell: |
         cd /opt/kfarm
         set -a

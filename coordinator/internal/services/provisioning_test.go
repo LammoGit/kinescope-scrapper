@@ -137,6 +137,36 @@ func TestPlaybookUsesBundledFFmpegOnPath(t *testing.T) {
 	}
 }
 
+func TestPlaybookFallbackAgentRunsAsSSHUser(t *testing.T) {
+	service := &ProvisioningService{coordinatorURL: "https://coordinator.test", keysDir: "/keys"}
+	worker := domain.Worker{ID: 9, Config: domain.WorkerConfig{
+		Name:        "worker",
+		SSHUser:     "agent",
+		StoragePath: "/data/videos",
+		Threads:     2,
+	}}
+	seed := make([]byte, 32)
+
+	rendered := service.playbook(worker, "/tmp/agent.py", "", seed, "ssh-ed25519 AAAA", "/opt/kfarm-tools/ffmpeg")
+	if !strings.Contains(rendered, "owner: \"agent\"") || !strings.Contains(rendered, "path: /opt/kfarm/agent.log") {
+		t.Fatal("system playbook should create the agent log owned by the SSH user")
+	}
+	if !strings.Contains(rendered, "    - name: Start the agent without systemd\n      become_user: \"agent\"\n") {
+		t.Fatal("fallback nohup agent should run as the SSH user, not root")
+	}
+
+	rootWorker := domain.Worker{ID: 10, Config: domain.WorkerConfig{
+		Name:        "root-worker",
+		SSHUser:     "root",
+		StoragePath: "/data/videos",
+		Threads:     2,
+	}}
+	rootRendered := service.playbook(rootWorker, "/tmp/agent.py", "", seed, "ssh-ed25519 AAAA", "")
+	if strings.Contains(rootRendered, "become_user:") {
+		t.Fatal("root installs should not switch users when starting the fallback agent")
+	}
+}
+
 func TestRootlessStoragePathRelocatesOutsideHome(t *testing.T) {
 	cases := []struct {
 		home       string

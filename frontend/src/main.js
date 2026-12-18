@@ -187,12 +187,16 @@ function mapVideo(v){
 // A video stays "found" in its own metadata until a worker finishes the file.
 // Refresh the dynamic fields from indexes built in rebuildCore so the cost is
 // O(videos + jobs) instead of scanning every job for every video.
-function refreshVideo(v,downloads,serverByName){
+function refreshVideo(v,downloads,serverById,videoServers,serverByName){
   const download=downloads.get(v.nid);
   const status=download?'downloading':v.baseStatus;
   v.status=status;
   const meta=v.raw&&v.raw.storage_metadata||{};
-  const server=serverByName.get(meta.server_name);
+  // A worker name can be reused after deletion, while job items retain the
+  // actual worker id that downloaded the video. Prefer the id and fall back
+  // to the legacy server_name only when the job no longer records one.
+  const assigned=videoServers.get(v.nid);
+  const server=assigned?serverById.get(assigned):serverByName.get(meta.server_name);
   v.serverId=server?server.id:null;
   v.dlBytes=download?(Number(download.bytes)||0):0;
   v.dlSpeed=download?(Number(download.speed)||0):0;
@@ -282,18 +286,22 @@ function rebuildCore(){
   const prev={};state.servers.forEach(s=>{prev[s.nid]=s});
   state.servers=dataCache.workers.map(w=>mapServer(w,dataCache.workerMetrics[w.id],prev[w.id]));
   serverIndex=new Map(state.servers.map(s=>[s.id,s]));
+  const serverById=new Map(state.servers.map(s=>[s.nid,s]));
   const serverByName=new Map();
   state.servers.forEach(s=>{if(!serverByName.has(s.label))serverByName.set(s.label,s);if(!serverByName.has(s.host))serverByName.set(s.host,s)});
   const downloads=new Map();
+  const videoServers=new Map();
   for(const j of dataCache.jobs){
     const cfg=j.config||{};
     if(cfg.type!=='download')continue;
     for(const it of cfg.items||[]){
-      if(it.status==='downloading')downloads.set(Number(it.video_id),it);
+      const videoId=Number(it.video_id);
+      if(it.status==='downloading')downloads.set(videoId,it);
+      if(it.server_id)videoServers.set(videoId,Number(it.server_id));
     }
   }
   const videoMap=new Map();
-  state.videos.forEach(v=>{refreshVideo(v,downloads,serverByName);videoMap.set(v.nid,v)});
+  state.videos.forEach(v=>{refreshVideo(v,downloads,serverById,videoServers,serverByName);videoMap.set(v.nid,v)});
   const foundByJob=new Map();
   state.videos.forEach(v=>{if(v.jobId)foundByJob.set(v.jobId,(foundByJob.get(v.jobId)||0)+1)});
   state.events=dataCache.events.map(mapEvent);
